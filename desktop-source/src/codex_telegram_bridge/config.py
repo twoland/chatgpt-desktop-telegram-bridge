@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import math
+import re
 import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "codex-telegram-bridge" / "config.toml"
@@ -56,10 +58,23 @@ class BridgeConfig:
     usage_notifications: bool = True
     usage_poll_interval_seconds: float = 60
     usage_command: list[str] | None = None
+    usage_reports_enabled: bool = False
+    usage_reports_time: str = "09:00"
+    usage_reports_timezone: str = "UTC"
+    usage_reports_days: list[str] = field(default_factory=lambda: ["mon", "tue", "wed", "thu", "fri", "sat", "sun"])
     log_max_bytes: int = DEFAULT_LOG_MAX_BYTES
     log_backup_count: int = DEFAULT_LOG_BACKUP_COUNT
 
     def __post_init__(self) -> None:
+        if not isinstance(self.usage_reports_time, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", self.usage_reports_time):
+            raise ValueError("bridge.usage_reports_time must be HH:MM (24-hour)")
+        try:
+            ZoneInfo(self.usage_reports_timezone)
+        except (ZoneInfoNotFoundError, ValueError, TypeError) as exc:
+            raise ValueError("bridge.usage_reports_timezone must be an IANA timezone") from exc
+        if (not isinstance(self.usage_reports_days, list) or not self.usage_reports_days
+                or any(day not in ("mon", "tue", "wed", "thu", "fri", "sat", "sun") for day in self.usage_reports_days)):
+            raise ValueError("bridge.usage_reports_days must be a nonempty list of mon through sun")
         if not math.isfinite(self.usage_poll_interval_seconds) or self.usage_poll_interval_seconds < 15:
             raise ValueError("bridge.usage_poll_interval_seconds must be at least 15 seconds")
         if self.usage_command is not None and (not isinstance(self.usage_command, list)
@@ -135,6 +150,10 @@ def load_config(path: Path | None) -> AppConfig:
         usage_notifications=bool(bridge_raw.get("usage_notifications", True)),
         usage_poll_interval_seconds=float(bridge_raw.get("usage_poll_interval_seconds", 60)),
         usage_command=bridge_raw.get("usage_command"),
+        usage_reports_enabled=bool(bridge_raw.get("usage_reports_enabled", False)),
+        usage_reports_time=bridge_raw.get("usage_reports_time", "09:00"),
+        usage_reports_timezone=bridge_raw.get("usage_reports_timezone", "UTC"),
+        usage_reports_days=bridge_raw.get("usage_reports_days", ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]),
         log_max_bytes=int(bridge_raw.get("log_max_bytes", DEFAULT_LOG_MAX_BYTES)),
         log_backup_count=int(bridge_raw.get("log_backup_count", DEFAULT_LOG_BACKUP_COUNT)),
     )
@@ -182,6 +201,11 @@ console_log = false
 # Read-only quota notices go only to an explicitly paired private owner chat.
 usage_notifications = true
 usage_poll_interval_seconds = 60
+# Optional daily shared-account usage report, private owner DM only.
+usage_reports_enabled = false
+usage_reports_time = "09:00"
+usage_reports_timezone = "UTC"
+usage_reports_days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 # Optional override; otherwise uses the configured app bundle, then codex on PATH.
 # usage_command = ["/path/to/codex", "app-server"]
 log_max_bytes = 10485760

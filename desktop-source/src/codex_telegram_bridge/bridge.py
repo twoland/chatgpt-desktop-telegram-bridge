@@ -27,6 +27,7 @@ from .formatting import (
 from .state import ApprovalCleanupMessage, BridgeState, QueuedInput, ThreadState
 from .telegram_api import SentMessage, TelegramApiError, TelegramBotApi
 from .usage_notifications import UsageNotifications
+from .usage_reports import UsageReports
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +130,10 @@ class BridgeApp:
         usage = UsageNotifications(self.config, self.state, send=self.telegram.send_message, save=self._save_state)
         if usage.enabled:
             self._tasks.add(asyncio.create_task(usage.run(self._shutdown), name="codex-usage-notifications"))
+
+        reports = UsageReports(self.config, self.state, send=self.telegram.send_message, save=self._save_state)
+        if reports.enabled:
+            self._tasks.add(asyncio.create_task(reports.run(self._shutdown), name="codex-usage-reports"))
 
         try:
             await self._cleanup_stale_approval_messages()

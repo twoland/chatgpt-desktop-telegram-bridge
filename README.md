@@ -130,6 +130,24 @@ Notifications are enabled by default when `telegram.primary_chat_id` is an expli
 
 Notification state is saved in the private bridge state file. Definitely rejected transient Telegram sends retry with exponential backoff and respect `retry_after`; sends with an uncertain outcome are held for inspection instead of risking duplicate alerts. A quota recovery notice does not guarantee that an interrupted agent automatically resumes, and does not refresh a stale desktop view. Saved inputs continue through the existing delivery checks and retry rules.
 
+### Scheduled usage reports (optional, off by default)
+
+Daily reports show the signed-in shared account's quota usage, remaining percentages and reported reset times. They do not attribute consumption to individual agents or machines. Reports go only to the explicitly paired private owner DM (`telegram.primary_chat_id`), never a group or an inferred first chat. They use read-only account checks and do not run an AI turn, redeem reset credits or buy anything.
+
+Configure these settings inside the existing `[bridge]` section of your private config:
+
+```toml
+usage_reports_enabled = true
+usage_reports_time = "09:00"             # 24-hour local time
+usage_reports_timezone = "Europe/London" # IANA timezone; default UTC
+usage_reports_days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+```
+
+Use a subset of days for a weekly or weekday schedule. Restart the listener after changing config. The default is **disabled**, independently of usage-limit alerts. While enabled, the running listener checks the schedule at `usage_poll_interval_seconds` intervals (default 60). If it starts after the scheduled time, it sends one current-day catch-up report, not a backlog of missed days. A skipped daylight-saving time runs at the first available later check; a repeated hour does not duplicate that day's report. Keep this Mac awake and the listener running for timely delivery.
+
+Missing or failed usage checks are reported as unavailable, never as zero usage. Safe send failures retry with exponential backoff; ambiguous sends are held to prevent duplicates. A report left pending beyond its calendar day expires. Delivery state survives restarts; changing the time during a day does not send a second report for that date. Set `usage_reports_enabled = false` to stop reports.
+
+
 ### Agent missing from the desktop sidebar
 
 The input adapter selects registered tasks through their visible sidebar entries. A collapsed, filtered or otherwise unrendered task can prevent delivery while Telegram and the desktop connection remain online. The bridge keeps the message, sends one specific notice, and waits 60 seconds between selection retries without counting them as failed sends. Open the assigned agent or make its sidebar entry visible. Previously uncertain submissions remain in reconciliation; opening the task does not authorize a duplicate send.

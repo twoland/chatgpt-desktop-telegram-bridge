@@ -1,0 +1,237 @@
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from codex_telegram_bridge.config import AppConfig, BridgeConfig, DesktopConfig, TelegramConfig, load_config
+from codex_telegram_bridge.state import BridgeState
+from codex_telegram_bridge.telegram_api import TelegramApiError
+from codex_telegram_bridge.usage_reports import UsageReports, report_text
+
+
+ZONE = ZoneInfo("America/New_York")
+
+
+def stamp(value):
+    return datetime.fromisoformat(value).timestamp()
+
+
+def quota():
+    return {"rateLimitsByLimitId": {"codex": {"primary": {
+        "usedPercent": 25, "windowDurationMins": 300, "resetsAt": 1800000000},
+        "secondary": {"usedPercent": 48, "windowDurationMins": 10080}}}}
+
+
+@pytest.fixture
+def reporter(tmp_path):
+    config = AppConfig(TelegramConfig("fake", primary_chat_id=123), DesktopConfig(), BridgeConfig(
+        state_path=tmp_path / "state.json", usage_notifications=False,
+        usage_reports_enabled=True, usage_reports_timezone="America/New_York"))
+    state = BridgeState()
+    clock = [stamp("2026-12-02T08:59:00-05:00")]
+    async def save():
+        state.save(config.bridge.state_path)
+    r = UsageReports(config, state, send=AsyncMock(return_value=SimpleNamespace(message_id=88)),
+                     save=save, read=AsyncMock(return_value=quota()), clock=lambda: clock[0])
+    r.test_clock = clock
+    return r
+
+
+async def test_due_private_account_summary_once_and_restart(reporter):
+    r = reporter
+    await r.tick()
+    r.read.assert_not_awaited()
+    r.test_clock[0] += 60
+    await r.tick()
+    r.send.assert_awaited_once()
+    args = r.send.call_args.kwargs
+    assert args['chat_id'] == 123 and set(args) == {'chat_id', 'text'}
+    assert '5-hour quota: 25% used, 75% remaining' in args['text']
+    assert 'Weekly quota: 48% used, 52% remaining' in args['text']
+    assert 'Reset:' in args['text'] and 'EST' in args['text']
+    assert 'per-device' in args['text']
+    restarted = UsageReports(r.config, BridgeState.load(r.config.bridge.state_path), send=r.send,
+                             save=AsyncMock(), read=r.read, clock=r.clock)
+    await restarted.tick()
+    assert r.read.await_count == 1 and r.send.await_count == 1
+    r.test_clock[0] = stamp('2026-12-05T11:00:00-05:00')
+    await restarted.tick()
+    assert r.send.await_count == 2  # One current report, no missed-day backlog.
+
+
+async def test_default_off_and_independent_of_limit_alert_setting(reporter):
+    r = reporter
+    assert BridgeConfig().usage_reports_enabled is False
+    r.config.bridge.usage_reports_enabled = False
+    off = UsageReports(r.config, r.state, send=r.send, save=r.save, read=r.read)
+    await off.tick()
+    r.send.assert_not_awaited()
+    r.read.assert_not_awaited()
+    assert r.enabled and not r.config.bridge.usage_notifications
+
+
+@pytest.mark.parametrize('owner', [None, -123, 0, True])
+async def test_no_unpaired_or_group_destination(reporter, owner):
+    r = reporter
+    r.config.telegram.primary_chat_id = owner
+    r.config.telegram.allowed_chat_ids = [456]
+    new = UsageReports(r.config, r.state, send=r.send, save=r.save, read=r.read)
+    await new.tick()
+    assert not new.enabled
+    r.send.assert_not_awaited()
+
+
+async def test_weekday_schedule_and_timezone(reporter):
+    r = reporter
+    r.config.bridge.usage_reports_days = ['mon']
+    r.test_clock[0] = stamp('2026-12-06T15:00:00+00:00')  # Sunday.
+    await r.tick()
+    r.read.assert_not_awaited()
+    r.test_clock[0] = stamp('2026-12-07T13:59:00+00:00')  # 08:59 New York.
+    await r.tick()
+    r.read.assert_not_awaited()
+    r.test_clock[0] += 60
+    await r.tick()
+    r.send.assert_awaited_once()
+
+
+async def test_dst_skipped_time_and_repeated_hour_do_not_duplicate(reporter):
+    r = reporter
+    r.config.bridge.usage_reports_time = '02:30'
+    r.test_clock[0] = stamp('2026-03-08T01:59:00-05:00')
+    await r.tick()
+    r.read.assert_not_awaited()
+    r.test_clock[0] = stamp('2026-03-08T03:00:00-04:00')
+    await r.tick()
+    assert r.send.await_count == 1
+    r.config.bridge.usage_reports_time = '01:30'
+    r.test_clock[0] = stamp('2026-11-01T01:30:00-04:00')
+    await r.tick()
+    r.test_clock[0] = stamp('2026-11-01T01:30:00-05:00')
+    await r.tick()
+    assert r.send.await_count == 2
+
+
+@pytest.mark.parametrize('payload', [{}, None, {'rateLimits': {'primary': {'usedPercent': None}}}])
+async def test_unavailable_is_not_zero_usage(reporter, payload):
+    r = reporter
+    r.test_clock[0] += 60
+    r.read.return_value = payload
+    await r.tick()
+    assert 'unavailable' in r.send.call_args.kwargs['text']
+    assert '0% used' not in r.send.call_args.kwargs['text']
+
+
+async def test_read_error_still_reports_unavailable_without_secret(reporter):
+    r = reporter
+    r.test_clock[0] += 60
+    r.read.side_effect = TimeoutError('private authentication detail')
+    await r.tick()
+    text = r.send.call_args.kwargs['text']
+    assert 'unavailable' in text and 'private authentication' not in text
+
+
+async def test_safe_retry_uses_persisted_report_and_backoff(reporter):
+    r = reporter
+    r.test_clock[0] += 60
+    r.send.side_effect = TelegramApiError('busy', retryable=True, retry_after=120)
+    await r.tick()
+    assert r.data['notice']['status'] == 'pending'
+    await r.tick()
+    assert r.send.await_count == 1
+    r.test_clock[0] += 120
+    r.send.side_effect = None
+    await r.tick()
+    assert r.send.await_count == 2 and r.read.await_count == 1
+    assert r.data['notice']['message_id'] == 88
+
+
+async def test_uncertain_and_interrupted_sends_are_not_replayed(reporter):
+    r = reporter
+    r.test_clock[0] += 60
+    r.send.side_effect = TelegramApiError('timeout', uncertain=True)
+    await r.tick()
+    assert r.data['notice']['status'] == 'uncertain'
+    r.data['notice']['status'] = 'sending'
+    await r.save()
+    restarted = UsageReports(r.config, BridgeState.load(r.config.bridge.state_path), send=r.send,
+                             save=AsyncMock(), read=r.read, clock=r.clock)
+    await restarted.tick()
+    assert restarted.data['notice']['status'] == 'uncertain' and r.send.await_count == 1
+
+
+async def test_old_pending_expires_and_new_owner_does_not_receive_old_data(reporter):
+    r = reporter
+    r.data['notice'] = {'kind': 'daily', 'date': '2026-12-01', 'status': 'pending', 'text': 'old private report'}
+    await r.tick()
+    assert r.data['notice']['status'] == 'expired'
+    r.send.assert_not_awaited()
+    r.config.telegram.primary_chat_id = 456
+    new = UsageReports(r.config, r.state, send=r.send, save=r.save, read=r.read, clock=r.clock)
+    assert new.data == {'owner': 456}
+
+
+@pytest.mark.parametrize('kwargs', [
+    {'usage_reports_time': '24:00'}, {'usage_reports_time': '9:00'},
+    {'usage_reports_timezone': 'unknown/zone'}, {'usage_reports_timezone': None},
+    {'usage_reports_days': []}, {'usage_reports_days': ['monday']}, {'usage_reports_days': 'mon'},
+])
+def test_schedule_config_validation(kwargs):
+    with pytest.raises(ValueError):
+        BridgeConfig(**kwargs)
+
+
+def test_config_load_and_legacy_payload(tmp_path):
+    p = tmp_path / 'config.toml'
+    p.write_text('[telegram]\nbot_token="fake"\n[bridge]\nusage_reports_enabled=true\nusage_reports_time="18:15"\nusage_reports_timezone="Europe/London"\nusage_reports_days=["mon","fri"]\n')
+    c = load_config(p).bridge
+    assert c.usage_reports_enabled and c.usage_reports_days == ['mon', 'fri']
+    assert c.usage_reports_time == '18:15' and c.usage_reports_timezone == 'Europe/London'
+    now = datetime.fromisoformat('2026-12-02T09:00:00-05:00')
+    text = report_text({'rateLimits': {'primary': {'usedPercent': 0}}}, now)
+    assert '0% used, 100% remaining' in text and 'Reset:' not in text
+
+
+async def test_reports_run_while_desktop_sync_blocked_with_limit_alerts_disabled(reporter, monkeypatch):
+    import asyncio
+    from codex_telegram_bridge.bridge import BridgeApp
+    r = reporter
+    r.config.bridge.usage_reports_time = '00:00'
+    checked, syncing = asyncio.Event(), asyncio.Event()
+    desktop = SimpleNamespace(start=AsyncMock(return_value=SimpleNamespace(
+        page_title='Codex', page_url='app://-/', debugger_url='local')),
+        wait_until_task_index_ready=AsyncMock(), close=AsyncMock())
+    app = BridgeApp(r.config, r.state, desktop=desktop)
+    await app.telegram.close()
+    app.telegram = SimpleNamespace(get_me=AsyncMock(return_value={'id': 42}),
+                                   send_message=r.send, close=AsyncMock())
+    app._cleanup_stale_approval_messages = AsyncMock()
+    async def blocked():
+        syncing.set()
+        await asyncio.Event().wait()
+    app._sync_all_threads_once = blocked
+    real_init = UsageReports.__init__
+    def init(self, *args, **kwargs):
+        real_init(self, *args, **kwargs)
+        async def read(config):
+            checked.set()
+            return quota()
+        self.read = read
+    monkeypatch.setattr(UsageReports, '__init__', init)
+    runner = asyncio.create_task(app.run())
+    try:
+        await asyncio.wait_for(syncing.wait(), 1)
+        await asyncio.wait_for(checked.wait(), 1)
+        for _ in range(10):
+            if r.send.await_count:
+                break
+            await asyncio.sleep(0)
+        r.send.assert_awaited_once()
+        assert 'Daily Codex usage' in r.send.call_args.kwargs['text']
+    finally:
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+    assert not app._tasks
+    desktop.close.assert_awaited_once()
