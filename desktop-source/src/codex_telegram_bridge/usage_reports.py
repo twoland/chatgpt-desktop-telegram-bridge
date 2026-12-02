@@ -55,15 +55,18 @@ def report_text(payload, now):
             reset_text = when.strftime("%a %d %b, %H:%M %Z") + f" ({reset_countdown(remaining)})"
             if number(minutes) and minutes > 0 and remaining > 0:
                 elapsed = minutes * 60 - remaining
-                # An absent, inconsistent or just-started window cannot establish a useful rate.
-                if number(elapsed) and elapsed >= 60:
+                # Hide the rate until one full 24-hour day of this window has elapsed.
+                if number(elapsed) and 0 <= elapsed < 86400:
+                    average = None
+                elif number(elapsed) and elapsed >= 86400:
                     average = f"{used * 86400 / elapsed:.1f}%"
         except (ValueError, OverflowError, OSError):
             pass
     used_text = f"{used:g}%" if number(used) else "unavailable"
+    average_line = f"Average daily usage: {average}\n" if average is not None else ""
     return ("Daily Codex usage check\n\n"
             f"{title} used: {used_text}\n"
-            f"Average daily usage: {average}\n\n"
+            f"{average_line}\n"
             f"Reset: {reset_text}")
 
 

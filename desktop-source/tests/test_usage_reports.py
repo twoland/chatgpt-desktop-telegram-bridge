@@ -265,8 +265,8 @@ def test_reset_countdown(remaining, expected):
         assert 'Average daily usage: unavailable' in text
 
 
-@pytest.mark.parametrize('remaining', [7*86400+1, 7*86400, 7*86400-30])
-def test_average_unknown_for_future_or_just_started_window(remaining):
+@pytest.mark.parametrize('remaining', [7*86400+1])
+def test_average_unknown_for_inconsistent_window(remaining):
     now = datetime.fromisoformat('2026-06-03T12:00:00-04:00')
     assert 'Average daily usage: unavailable' in report_text(weekly_payload(12, now.timestamp()+remaining), now)
 
@@ -285,3 +285,24 @@ def test_shared_codex_weekly_preferred_over_other_meter_and_short_window():
                   'secondary': {'usedPercent': 12, 'windowDurationMins': 10080}}}}
     text = report_text(payload, now)
     assert 'Weekly quota used: 12%' in text and '99%' not in text and '80%' not in text
+
+
+@pytest.mark.parametrize('elapsed', [0, 30, 3600, 23*3600, 86400-1])
+def test_average_line_hidden_during_first_full_day(elapsed):
+    now = datetime.fromisoformat('2026-06-03T12:00:00-04:00')
+    text = report_text(weekly_payload(12, now.timestamp()+7*86400-elapsed), now)
+    assert 'Average daily usage' not in text
+    assert 'Weekly quota used: 12%\n\nReset:' in text
+
+
+@pytest.mark.parametrize('elapsed, expected', [(86400, '12.0%'), (86401, '12.0%'), (2*86400, '6.0%')])
+def test_average_shown_from_exactly_24_hours(elapsed, expected):
+    now = datetime.fromisoformat('2026-06-03T12:00:00-04:00')
+    text = report_text(weekly_payload(12, now.timestamp()+7*86400-elapsed), now)
+    assert f'Average daily usage: {expected}' in text
+
+
+def test_first_day_boundary_uses_elapsed_hours_across_spring_dst():
+    start = datetime(2026, 3, 7, 12, tzinfo=ZONE)
+    now = datetime(2026, 3, 8, 12, tzinfo=ZONE)  # 23 elapsed hours, despite new calendar date.
+    assert 'Average daily usage' not in report_text(weekly_payload(12, start.timestamp()+7*86400), now)
