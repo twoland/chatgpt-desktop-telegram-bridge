@@ -48,10 +48,10 @@ async def test_due_private_account_summary_once_and_restart(reporter):
     r.send.assert_awaited_once()
     args = r.send.call_args.kwargs
     assert args['chat_id'] == 123 and set(args) == {'chat_id', 'text'}
-    assert '5-hour quota: 25% used, 75% remaining' in args['text']
-    assert 'Weekly quota: 48% used, 52% remaining' in args['text']
-    assert 'Reset:' in args['text'] and 'EST' in args['text']
-    assert 'per-device' in args['text']
+    assert args['text'].startswith('Daily Codex usage check\n\nWeekly quota used: 48%')
+    assert '5-hour' not in args['text']
+    assert 'Average daily usage: unavailable' in args['text']
+    assert 'Reset: unavailable' in args['text']
     restarted = UsageReports(r.config, BridgeState.load(r.config.bridge.state_path), send=r.send,
                              save=AsyncMock(), read=r.read, clock=r.clock)
     await restarted.tick()
@@ -191,7 +191,7 @@ def test_config_load_and_legacy_payload(tmp_path):
     assert c.usage_reports_time == '18:15' and c.usage_reports_timezone == 'Europe/London'
     now = datetime.fromisoformat('2026-12-02T09:00:00-05:00')
     text = report_text({'rateLimits': {'primary': {'usedPercent': 0}}}, now)
-    assert '0% used, 100% remaining' in text and 'Reset:' not in text
+    assert 'Quota used: 0%' in text and 'Reset: unavailable' in text
 
 
 async def test_reports_run_while_desktop_sync_blocked_with_limit_alerts_disabled(reporter, monkeypatch):
@@ -235,3 +235,53 @@ async def test_reports_run_while_desktop_sync_blocked_with_limit_alerts_disabled
         await asyncio.gather(runner, return_exceptions=True)
     assert not app._tasks
     desktop.close.assert_awaited_once()
+
+
+def weekly_payload(used, reset, minutes=10080):
+    return {'rateLimits': {'primary': {'usedPercent': used, 'resetsAt': reset,
+                                       'windowDurationMins': minutes}}}
+
+
+def test_requested_layout_and_elapsed_window_average():
+    now = datetime.fromisoformat('2026-06-03T12:00:00-04:00').astimezone(ZONE)
+    reset = now.timestamp() + 5 * 86400  # Two days of the weekly window elapsed.
+    assert report_text(weekly_payload(12, reset), now) == (
+        'Daily Codex usage check\n\n'
+        'Weekly quota used: 12%\n'
+        'Average daily usage: 6.0%\n\n'
+        'Reset: Mon 08 Jun, 12:00 EDT (in 5 days)')
+
+
+@pytest.mark.parametrize('remaining, expected', [
+    (6*86400+10*3600, 'in 6 days 10 hours'), (86400+3600, 'in 1 day 1 hour'),
+    (3600, 'in 1 hour'), (120, 'in 2 minutes'), (30, 'in less than a minute'),
+    (0, 'due now'), (-3600, 'due now'),
+])
+def test_reset_countdown(remaining, expected):
+    now = datetime.fromisoformat('2026-06-03T12:00:00-04:00')
+    text = report_text(weekly_payload(12, now.timestamp()+remaining), now)
+    assert f'({expected})' in text
+    if remaining <= 0:
+        assert 'Average daily usage: unavailable' in text
+
+
+@pytest.mark.parametrize('remaining', [7*86400+1, 7*86400, 7*86400-30])
+def test_average_unknown_for_future_or_just_started_window(remaining):
+    now = datetime.fromisoformat('2026-06-03T12:00:00-04:00')
+    assert 'Average daily usage: unavailable' in report_text(weekly_payload(12, now.timestamp()+remaining), now)
+
+
+def test_rate_is_elapsed_time_not_calendar_days_across_dst():
+    now = datetime.fromisoformat('2026-11-02T00:00:00-05:00')
+    reset = now.timestamp()+6*86400
+    assert 'Average daily usage: 12.0%' in report_text(weekly_payload(12, reset), now)
+
+
+def test_shared_codex_weekly_preferred_over_other_meter_and_short_window():
+    now = datetime.fromisoformat('2026-06-03T12:00:00-04:00')
+    payload = {'rateLimitsByLimitId': {
+        'other': {'primary': {'usedPercent': 99, 'windowDurationMins': 10080}},
+        'codex': {'primary': {'usedPercent': 80, 'windowDurationMins': 300},
+                  'secondary': {'usedPercent': 12, 'windowDurationMins': 10080}}}}
+    text = report_text(payload, now)
+    assert 'Weekly quota used: 12%' in text and '99%' not in text and '80%' not in text

@@ -13,42 +13,58 @@ logger = logging.getLogger(__name__)
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
+def reset_countdown(seconds):
+    if seconds <= 0:
+        return "due now"
+    days, remainder = divmod(int(seconds), 86400)
+    hours = remainder // 3600
+    if days:
+        text = f"in {days} day{'s' if days != 1 else ''}"
+        if hours:
+            text += f" {hours} hour{'s' if hours != 1 else ''}"
+        return text
+    if hours:
+        return f"in {hours} hour{'s' if hours != 1 else ''}"
+    minutes = int(seconds) // 60
+    return f"in {minutes} minute{'s' if minutes != 1 else ''}" if minutes else "in less than a minute"
+
+
 def report_text(payload, now):
-    lines = [f"Daily Codex usage — {now:%Y-%m-%d} ({now.tzinfo})"]
     buckets = payload.get("rateLimitsByLimitId") if isinstance(payload, dict) else None
     if not isinstance(buckets, dict) or not buckets:
         legacy = payload.get("rateLimits") if isinstance(payload, dict) else None
         buckets = {"codex": legacy} if isinstance(legacy, dict) else {}
-    found = False
-    for key, bucket in list(buckets.items())[:8]:
-        if not isinstance(bucket, dict):
-            continue
-        label = " ".join(str(bucket.get("limitName") or bucket.get("limitId") or key).split())[:80]
-        for name in ("primary", "secondary"):
-            window = bucket.get(name)
-            if not isinstance(window, dict) or not number(window.get("usedPercent")):
-                continue
-            used = window["usedPercent"]
-            if not 0 <= used <= 100:
-                continue
-            minutes = window.get("windowDurationMins")
-            title = name.capitalize() + " quota"
-            if number(minutes) and minutes > 0:
-                title = ("Weekly quota" if minutes == 10080 else
-                         f"{minutes / 60:g}-hour quota" if minutes % 60 == 0 else f"{minutes:g}-minute quota")
-            line = f"{label} · {title}: {used:g}% used, {100 - used:g}% remaining."
-            reset = window.get("resetsAt")
-            if number(reset) and 0 < reset < 253402300800:
-                try:
-                    line += " Reset: " + datetime.fromtimestamp(reset, now.tzinfo).strftime("%a %d %b, %H:%M %Z") + "."
-                except (ValueError, OverflowError, OSError):
-                    pass
-            lines.append(line)
-            found = True
-    if not found:
-        lines.append("Current quota data is unavailable; no usage percentage can be confirmed.")
-    lines.append("Shared account usage, not per-agent or per-device consumption.")
-    return "\n\n".join(lines)
+    # Focus on the shared Codex quota rather than unrelated model-specific buckets.
+    bucket = buckets.get("codex") or next(iter(buckets.values()), {})
+    windows = [bucket.get(name) for name in ("primary", "secondary")] if isinstance(bucket, dict) else []
+    windows = [w for w in windows if isinstance(w, dict) and number(w.get("usedPercent"))
+               and 0 <= w["usedPercent"] <= 100]
+    weekly = next((w for w in windows if w.get("windowDurationMins") == 10080), None)
+    window = weekly if weekly is not None else max(windows, default={}, key=lambda w:
+        w["windowDurationMins"] if number(w.get("windowDurationMins")) else 0)
+    minutes, used, reset = (window.get(key) for key in ("windowDurationMins", "usedPercent", "resetsAt"))
+    title = "Weekly quota" if weekly is not None or not window else "Quota"
+    if weekly is None and number(minutes) and minutes > 0:
+        title = f"{minutes / 60:g}-hour quota" if minutes % 60 == 0 else f"{minutes:g}-minute quota"
+    average = "unavailable"
+    reset_text = "unavailable"
+    if number(reset) and 0 < reset < 253402300800:
+        try:
+            when = datetime.fromtimestamp(reset, now.tzinfo)
+            remaining = reset - now.timestamp()
+            reset_text = when.strftime("%a %d %b, %H:%M %Z") + f" ({reset_countdown(remaining)})"
+            if number(minutes) and minutes > 0 and remaining > 0:
+                elapsed = minutes * 60 - remaining
+                # An absent, inconsistent or just-started window cannot establish a useful rate.
+                if number(elapsed) and elapsed >= 60:
+                    average = f"{used * 86400 / elapsed:.1f}%"
+        except (ValueError, OverflowError, OSError):
+            pass
+    used_text = f"{used:g}%" if number(used) else "unavailable"
+    return ("Daily Codex usage check\n\n"
+            f"{title} used: {used_text}\n"
+            f"Average daily usage: {average}\n\n"
+            f"Reset: {reset_text}")
 
 
 class UsageReports(UsageNotifications):

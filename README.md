@@ -132,7 +132,7 @@ Notification state is saved in the private bridge state file. Definitely rejecte
 
 ### Scheduled usage reports (optional, off by default)
 
-Daily reports show the signed-in shared account's quota usage, remaining percentages and reported reset times. They do not attribute consumption to individual agents or machines. Reports go only to the explicitly paired private owner DM (`telegram.primary_chat_id`), never a group or an inferred first chat. They use read-only account checks and do not run an AI turn, redeem reset credits or buy anything.
+Daily reports show the signed-in shared Codex account's weekly quota used, average daily usage and reported reset time with a days/hours countdown. Average daily usage is the percentage points of that quota consumed divided by elapsed 24-hour days since the reported window began (`resetsAt - windowDurationMins * 60`), not a previous-day delta or a division by seven. Missing, inconsistent or just-started window timing is shown as unavailable. The weekly quota is preferred; if absent, an available shorter window is clearly labelled. They do not attribute consumption to individual agents or machines. Reports go only to the explicitly paired private owner DM (`telegram.primary_chat_id`), never a group or an inferred first chat. They use read-only account checks and do not run an AI turn, redeem reset credits or buy anything.
 
 Configure these settings inside the existing `[bridge]` section of your private config:
 
