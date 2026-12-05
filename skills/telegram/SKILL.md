@@ -109,7 +109,16 @@ Use a unique task owner and a canonical browser name. Chrome profiles share the 
 
 The helper records browser claims separately from the existing full-desktop `Status`/`Owner` fields. The bridge's Codex composer/queue adapter explicitly uses browser-compatible, app-bound control, so Telegram input can be delivered while a browser-only claim remains held. Other app-bound work can opt into `DesktopBooking(owner, browser_compatible=True, apps="App name", task="...")` only when it does not touch reserved browsers or shared desktop input. Compatible callers still serialize use of the desktop slot and respect its real owner and reservations.
 
-For shared keyboard/mouse/focus, system clipboard operations, OS dialogs, or a shared-screen capture, acquire a short ordinary `DesktopBooking(owner, apps="desktop", task="...")` claim. Keep the browser claim as well, and release the full-desktop claim immediately afterward. A full-desktop upgrade waits for other browser owners; it must not interrupt them. Browser-only mode is for app/tab-targeted work, not permission to drive other apps or bypass a genuine exclusive desktop owner.
+For shared keyboard/mouse/focus, system clipboard operations, OS dialogs, or a shared-screen capture, keep the browser-only claim and use this procedure:
+
+1. Prepare the exact inputs and decide the deterministic actions before acquiring the full desktop.
+2. Acquire a short ordinary `DesktopBooking(owner, apps="desktop", task="...")` claim for **one** `cua_repl.js` or equivalent native-input tool call that performs the shared operation. Deterministic input actions may be batched within that call.
+3. As soon as the call returns, emit the required browser-complete message, then release the full-desktop claim as the **next operation**. Release before interpreting the returned state, thinking, drafting, checking the run guard, running file/connector/API commands, or waiting.
+4. Keep the browser-only claim while assessing the result. If another shared-input call is needed, prepare it first, then acquire a fresh short full-desktop claim for that one call.
+
+App-targeted accessibility reads and per-window screenshots may use browser-only ownership when they do not use shared input or focus. A shared-screen capture still requires its own short full-desktop claim. Do not hold the full desktop across an entire care, profile, research, or multi-call inspection sequence.
+
+A full-desktop upgrade waits for other browser owners; it must not interrupt them. Browser-only mode is for app/tab-targeted work, not permission to drive other apps or bypass a genuine exclusive desktop owner. Finish estimates never expire ownership; do not steal or time out another claim.
 
 Telegram API sends, connectors, local files and reasoning need neither claim. Do not hold a full-desktop lease while researching, thinking or waiting for a Telegram reply. Use the task's original bounded run deadline; booking estimates do not extend it. Missing, malformed or ambiguous ownership stops only the affected UI action. Generated coordinator views continue to use their existing adapter; never write legacy fields into them.
 
