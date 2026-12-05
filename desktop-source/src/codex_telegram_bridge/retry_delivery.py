@@ -170,6 +170,7 @@ class RetryDeliveryMixin:
                 if native:
                     receipt = CurrentDesktopClient.queued_receipt(
                         await self.desktop.read_native_queue(thread.thread_id), job.text)
+                    job.desktop_wait_since = 0  # Access succeeded; later contention starts a new wait.
                     if receipt:
                         await self._confirm_native_queue(thread, job, receipt)
                         return
@@ -197,6 +198,7 @@ class RetryDeliveryMixin:
             awaiting_draft = job.phase == 'awaiting_draft'
             conversation = await self.desktop.send_message(thread.thread_id, job.text,
                 recover_draft=job.attempts > 1 or awaiting_queue_mode or awaiting_draft, checkpoint=checkpoint, **options)
+            job.desktop_wait_since = 0
             if isinstance(conversation, DesktopQueuedReceipt):
                 await self._confirm_native_queue(thread, job, conversation)
                 return
@@ -208,6 +210,7 @@ class RetryDeliveryMixin:
                 return
             await self._confirm_input(thread, job, conversation, match)
         except DesktopTaskNotVisibleError:
+            job.desktop_wait_since = 0
             if attempt_counted:
                 job.attempts -= 1
             # A previous uncertain click still requires reconciliation; showing
@@ -229,6 +232,7 @@ class RetryDeliveryMixin:
                     self.state.bind_message_reference(sent.chat_id, sent.message_id, thread.thread_id)
             await self._save_state()
         except DesktopDraftConflictError as exc:
+            job.desktop_wait_since = 0
             if attempt_counted:
                 job.attempts -= 1
             job.phase = 'awaiting_draft'
@@ -240,6 +244,7 @@ class RetryDeliveryMixin:
                 logger.warning('Input saved; desktop draft must be resolved (task=%s, message=%s, context=%s, chars=%s, matches_saved_input=%s)',
                                thread.thread_id, input_key(job), exc.context, len(exc.draft_text), known)
         except DesktopQueueModeError:
+            job.desktop_wait_since = 0
             if attempt_counted:
                 job.attempts -= 1
             job.phase = 'awaiting_queue_mode'
@@ -269,7 +274,7 @@ class RetryDeliveryMixin:
                     sent = await self._send_with_reply_mode(thread,
                         source_message_id=job.message_id,
                         send=lambda target: self._safe_send_message(chat_id=job.chat_id,
-                            text='Your message is saved, but the shared desktop is busy. '
+                            text='Your message is saved and waiting for desktop input access. '
                                  + detail + ' Delivery will retry automatically; no need to resend.',
                             reply_to_message_id=target))
                     if sent:
