@@ -6,6 +6,7 @@ import json
 import re
 import string
 import html
+import hashlib
 from pathlib import Path
 
 from .desktop_client import (
@@ -15,6 +16,12 @@ from .desktop_client import (
     _raise_if_thread_turn_is_active,
 )
 from .rollout_reader import RolloutError, RolloutReader
+
+
+# Fail closed if the installed app's alternate follow-up handler changes. This
+# is a read-only compatibility probe, never an invocation of React callbacks.
+QUEUE_ALTERNATE_HANDLER_SHA256 = "0d609df905640ba4130a6fe1d751cbd9e715d5c972da7cbfa1e3e34c83571821"
+QUEUE_PARENT_COMPONENT_SHA256 = "7b2bb088c2def82fc9820e3feadb8aa3aacbc7143cbd0668e22ab89edcdc009a"
 
 
 def normalized_editor_text(value: str) -> str:
@@ -95,6 +102,9 @@ def composer_js(body: str, thread_id: str | None = None) -> str:
       if (entries.length !== 1) return {ok:false,error:'ambiguous-or-missing-composer'};
       const composer=entries[0], panel=composer.closest('[data-composer-body]');
       if (!panel) return {ok:false,error:'missing-composer-panel'};
+      // Current app layouts can place footer actions beside the editor body.
+      // Stay inside this composer's root, never search the whole document for Send.
+      const controls=composer.closest('[data-codex-composer-root]') || panel;
       // Inline suggestions are ProseMirror decorations, not document content.
       // innerText includes those suggestions and the "Press Tab to accept" hint.
       const editorText=()=>{
@@ -282,6 +292,79 @@ class CurrentDesktopClient(CodexDesktopClient):
             raise DesktopClientError("Recovery draft differs; nothing was sent")
         return await self._submit_and_wait(thread_id, text, {t.turn_id for t in baseline.turns})
 
+    async def _queue_with_native_shortcut(self, thread_id, text):
+        """Use the app's alternate Queue gesture only with positive capability proof."""
+        probe_code = r"""
+          const wanted=""" + json.dumps(normalized_editor_text(text)) + r""";
+          if(editorText()===null || editorText().replace(/\r\n/g,'\n').trim().split('\n').filter(l=>l.trim()).join('\n')!==wanted)
+            return {ok:false,error:'composer-updating'};
+          const buttons=[...controls.querySelectorAll('button')].filter(b=>{
+            const r=b.getBoundingClientRect(),s=getComputedStyle(b);
+            return r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'&&!b.closest('[hidden], [inert], [aria-hidden="true"]');
+          });
+          const steer=buttons.filter(b=>b.getAttribute('aria-label')==='Steer');
+          if(steer.length!==1||steer[0].disabled||steer[0].getAttribute('aria-disabled')==='true'
+              ||buttons.some(b=>['Send','Send message','Queue'].includes(b.getAttribute('aria-label'))))
+            return {ok:false,error:'unverified-queue-shortcut'};
+          const root=document.getElementById('root'),key=Object.keys(root).find(k=>k.startsWith('__reactContainer'));
+          const entry=key&&root[key],stack=entry?[entry.stateNode?.current||entry]:[],seen=new Set(),controllers=new Set(),users=new Set(),caches=[];
+          while(stack.length&&seen.size<25000){
+            const f=stack.pop();if(!f||seen.has(f))continue;seen.add(f);
+            const v=f.memoizedProps?.value;
+            if(v&&typeof v.getEnterBehavior==='function'&&v.view?.dom===composer)controllers.add(v);
+            if(v&&typeof v.userId==='string'&&'authMethod'in v&&'requiresAuth'in v&&'accountId'in v)users.add(v.userId);
+            for(const a of f.updateQueue?.memoCache?.data??[]){
+              if(Array.isArray(a)&&a.length===54&&a[20]?.view?.dom===composer&&a[51]?.view?.dom===composer&&typeof a[28]==='function'){
+                if(typeof f.type!=='function'||f.type!==f.elementType)return {ok:false,error:'unverified-queue-parent'};
+                caches.push({slots:a,parent:f.type});
+              }
+            }
+            if(f.child)stack.push(f.child);if(f.sibling)stack.push(f.sibling);
+          }
+          if(stack.length||controllers.size!==1||users.size!==1||caches.length!==1)
+            return {ok:false,error:'unverified-queue-shortcut'};
+          const controller=[...controllers][0],a=caches[0].slots,user=[...users][0];
+          if(a[20]!==controller||a[19]!==true||a[22]!==false||a[23]!==true)
+            return {ok:false,error:'unverified-queue-shortcut'};
+          const prefix='codex:follow-up-steer-tip:'+user+':';
+          // The first alternate gesture can otherwise be rewritten to Steer.
+          if(localStorage.getItem(prefix+'shown')===null&&localStorage.getItem(prefix+'shortcut-used')===null)
+            return {ok:false,error:'unverified-queue-shortcut'};
+          const behavior=controller.getEnterBehavior();
+          const modifiers=behavior==='enter'?2:['cmdIfMultiline','cmdAlways'].includes(behavior)?10:null;
+          if(modifiers===null)return {ok:false,error:'unverified-queue-shortcut'};
+          if(__FOCUS__)composer.focus();
+          return {ok:!__FOCUS__||document.activeElement===composer,modifiers,
+            handlerSource:a[28].toString(),parentSource:caches[0].parent.toString()};
+        """
+
+        def verified(value):
+            return (isinstance(value, dict) and value.get('ok') is True
+                    and value.get('modifiers') in {2, 10}
+                    and all(isinstance(value.get(key), str)
+                            and hashlib.sha256(value[key].encode()).hexdigest() == expected
+                            for key, expected in [('handlerSource', QUEUE_ALTERNATE_HANDLER_SHA256),
+                                                  ('parentSource', QUEUE_PARENT_COMPONENT_SHA256)]))
+
+        probe = await self._eval_json(composer_js(probe_code.replace('__FOCUS__', 'false'), thread_id))
+        if not verified(probe):
+            raise DesktopQueueModeError('Native Queue shortcut could not be verified; the draft was not submitted')
+        focused = await self._eval_json(composer_js(probe_code.replace('__FOCUS__', 'true'), thread_id))
+        if not verified(focused) or focused['modifiers'] != probe['modifiers']:
+            raise DesktopQueueModeError('Native Queue target changed; the draft was not submitted')
+        # Ctrl/Meta is accepted by the native alternate handler. Control avoids
+        # OS-specific shortcut guessing; dispatch stays bound to this app page.
+        try:
+            await self._call_cdp('Input.dispatchKeyEvent', {
+                'type': 'keyDown', 'key': 'Enter', 'code': 'Enter',
+                'windowsVirtualKeyCode': 13, 'modifiers': probe['modifiers'],
+            }, _allow_reconnect=False)
+        finally:
+            await self._call_cdp('Input.dispatchKeyEvent', {
+                'type': 'keyUp', 'key': 'Enter', 'code': 'Enter',
+                'windowsVirtualKeyCode': 13, 'modifiers': 0,
+            }, _allow_reconnect=False)
+
     async def _submit_and_wait(self, thread_id, text, previous, *, checkpoint=None, queue_if_busy=False):
         # ProseMirror text updates before React replaces the voice button with Send.
         # Wait for both to agree, checking identity and every nonempty text line.
@@ -299,22 +382,42 @@ class CurrentDesktopClient(CodexDesktopClient):
           if (normalizedText !== """ + json.dumps(normalized_editor_text(text)) + """ )
             return {ok:false,error:'composer-updating'};
           const allowed=""" + json.dumps(['Send message', 'Send', 'Queue'] if queue_if_busy else ['Send message', 'Send']) + """;
-          const buttons=[...panel.querySelectorAll('button')];
+          const buttons=[...controls.querySelectorAll('button')].filter(b=>{
+            const r=b.getBoundingClientRect(), s=getComputedStyle(b);
+            return r.width>0 && r.height>0 && s.visibility!=='hidden' && s.display!=='none'
+              && !b.closest('[hidden], [inert], [aria-hidden="true"]');
+          });
           const matches=buttons.filter(b=>allowed.includes(b.getAttribute('aria-label')));
           if(!matches.length && buttons.some(b=>b.getAttribute('aria-label')==='Steer' && !b.disabled))
             return {ok:false,error:'choose-queue-follow-up-behavior-in-app-settings'};
-          if (matches.length!==1 || matches[0].disabled) return {ok:false,error:'send-not-ready'};
+          if (!matches.length) {
+            if (!buttons.length) return {ok:false,error:'empty-composer-controls'};
+            if (buttons.some(b=>b.getAttribute('aria-label')==='Resume'))
+              return {ok:false,error:'task-resume-required'};
+            if (buttons.some(b=>b.getAttribute('aria-label')==='Stop'))
+              return {ok:false,error:'busy-without-queue-control'};
+            return {ok:false,error:'missing-send-control'};
+          }
+          if (matches.length!==1) return {ok:false,error:'ambiguous-send-control'};
+          if (matches[0].disabled || matches[0].getAttribute('aria-disabled')==='true')
+            return {ok:false,error:'disabled-send-control'};
           const mode=matches[0].getAttribute('aria-label');
           matches[0].click(); return {ok:true,mode};
         """, thread_id))
             if clicked and clicked.get("ok"):
                 break  # Never click again after an acknowledged click.
-            if checkpoint:
-                await checkpoint('ready')  # The UI confirms no click occurred.
             last_error = (clicked or {}).get("error", "composer-unavailable")
             if last_error == 'choose-queue-follow-up-behavior-in-app-settings':
-                raise DesktopQueueModeError('Set desktop Settings > General > Follow-up behavior to Queue; the draft was not submitted')
-            if last_error not in {"composer-updating", "send-not-ready"}:
+                if queue_if_busy:
+                    await self._queue_with_native_shortcut(thread_id, text)
+                    break
+                raise DesktopQueueModeError('Native Queue control is unavailable; the draft was not submitted')
+            if checkpoint:
+                await checkpoint('ready')  # The UI confirms no click occurred.
+            if last_error not in {"composer-updating", "send-not-ready", "missing-send-control",
+                                  "ambiguous-send-control", "disabled-send-control",
+                                  "empty-composer-controls", "task-resume-required",
+                                  "busy-without-queue-control"}:
                 raise DesktopClientError(f"Draft was not sent: {last_error}")
             await asyncio.sleep(.1)
         else:

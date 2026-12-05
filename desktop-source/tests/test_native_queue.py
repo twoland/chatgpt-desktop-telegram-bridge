@@ -213,18 +213,25 @@ async def test_queue_mode_checks_native_receipt_before_inserting_a_retry(idle_cl
 
 
 @pytest.mark.skipif(shutil.which('node') is None, reason='Node is needed for the actual DOM guard script')
+@pytest.mark.parametrize('layout', ['legacy-body', 'footer-sibling'])
 @pytest.mark.parametrize('labels,text,active,expected,clicks', [
     (['Queue'], 'follow-up', TASK, None, ['Queue']),
     (['Steer', 'Queue'], 'follow-up', TASK, None, ['Queue']),  # An earlier queued row has its own Steer action.
     (['Send'], 'follow-up', TASK, None, ['Send']),
     (['Steer'], 'follow-up', TASK, 'choose-queue-follow-up-behavior-in-app-settings', []),
-    (['Stop'], 'follow-up', TASK, 'send-not-ready', []),
-    (['Queue', 'Queue'], 'follow-up', TASK, 'send-not-ready', []),
+    (['Stop'], 'follow-up', TASK, 'busy-without-queue-control', []),
+    (['Resume'], 'follow-up', TASK, 'task-resume-required', []),
+    ([], 'follow-up', TASK, 'empty-composer-controls', []),
+    (['Queue', 'Queue'], 'follow-up', TASK, 'ambiguous-send-control', []),
     (['Queue'], 'another draft', TASK, 'composer-updating', []),
     (['Queue'], 'follow-up', 'foreign-task', 'wrong-task', []),
+    ([{'label': 'Send', 'hidden': True}, 'Queue'], 'follow-up', TASK, None, ['Queue']),
+    ([{'label': 'Queue', 'inert': True}], 'follow-up', TASK, 'empty-composer-controls', []),
+    ([{'label': 'Queue', 'aria_disabled': True}], 'follow-up', TASK, 'disabled-send-control', []),
+    ([{'label': 'Send', 'disabled': True}], 'follow-up', TASK, 'disabled-send-control', []),
 ])
 async def test_actual_submission_script_never_steers_or_sends_wrong_draft(
-        idle_client, labels, text, active, expected, clicks):
+        idle_client, layout, labels, text, active, expected, clicks):
     from codex_telegram_bridge.desktop_client import DesktopClientError
     client, _ = idle_client
     client._eval_json = AsyncMock(return_value={'ok': False, 'error': 'wrong-task'})
@@ -233,10 +240,18 @@ async def test_actual_submission_script_never_steers_or_sends_wrong_draft(
     expression = client._eval_json.call_args.args[0]
     fixture = r'''
 const input=JSON.parse(require('fs').readFileSync(0,'utf8')), clicks=[];
-const buttons=input.labels.map(label=>({disabled:false,getAttribute:()=>label,click:()=>clicks.push(label)}));
+const buttons=input.labels.map(value=>{
+  const spec=typeof value==='string'?{label:value}:value;
+  return {disabled:!!spec.disabled,
+    getAttribute:name=>name==='aria-label'?spec.label:name==='aria-disabled'&&spec.aria_disabled?'true':null,
+    getBoundingClientRect:()=>({width:spec.hidden?0:24,height:24}),
+    closest:()=>spec.inert?{}:null,click:()=>clicks.push(spec.label)};
+});
+const body={querySelectorAll:()=>input.layout==='legacy-body'?buttons:[]};
+const controls={querySelectorAll:()=>buttons};
 const composer={innerText:input.text+'\nSuggested reply\nPress Tab to accept', getBoundingClientRect:()=>({width:200,height:50}),
   pmViewDesc:{node:{type:{name:'doc'},content:{size:input.text.length},textBetween:()=>input.text}},
-  closest:()=>({querySelectorAll:()=>buttons})};
+  closest:selector=>selector==='[data-composer-body]'?body:input.layout==='footer-sibling'?controls:null};
 const root={__reactContainerTest:{stateNode:{current:{memoizedProps:{activeThreadId:input.active}}}}};
 global.getComputedStyle=()=>({visibility:'visible',display:'block'});
 global.document={getElementById:()=>root,querySelectorAll:s=>s.includes('contenteditable')?[composer]:[]};
@@ -244,7 +259,7 @@ const result=eval(input.expression);
 process.stdout.write(JSON.stringify({result,clicks}));
 '''
     run = subprocess.run([shutil.which('node'), '-e', fixture], text=True, capture_output=True,
-        input=json.dumps(dict(labels=labels, text=text, active=active, expression=expression)), check=True)
+        input=json.dumps(dict(layout=layout, labels=labels, text=text, active=active, expression=expression)), check=True)
     outcome = json.loads(run.stdout)
     assert outcome['clicks'] == clicks
     assert outcome['result'].get('error') == expected
