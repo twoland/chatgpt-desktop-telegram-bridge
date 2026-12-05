@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import json
+import math
 import os
 import re
 import subprocess
@@ -17,6 +18,15 @@ from tempfile import NamedTemporaryFile
 
 class BoardError(RuntimeError):
     pass
+
+
+def unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate browser claim field")
+        result[key] = value
+    return result
 
 
 @lru_cache(maxsize=1)
@@ -78,14 +88,189 @@ def initialize_legacy_board(home=None):
 
 
 class DesktopBooking:
-    def __init__(self, owner: str, home: Path | None = None):
+    def __init__(self, owner: str, home: Path | None = None, *, mode="desktop",
+                 browser="chrome", browser_compatible=False, apps="ChatGPT",
+                 task=None, estimate_seconds=60):
+        if mode not in {"desktop", "browser-only"}:
+            raise ValueError("Booking mode must be desktop or browser-only")
+        if not isinstance(owner, str) or not owner.strip() or any(c in owner for c in "\n\r|"):
+            raise ValueError("A booking requires a single-line owner")
+        if (type(estimate_seconds) not in {int, float} or not math.isfinite(estimate_seconds)
+                or estimate_seconds <= 0):
+            raise ValueError("Booking estimate must be positive")
+        if type(browser_compatible) is not bool:
+            raise ValueError("Browser compatibility must be explicit")
         home = home or Path.home()
         self.owner = owner
+        self.mode = mode
+        self.browser = self.browser_name(browser)
+        self.browser_compatible = browser_compatible
+        self.apps = apps
+        self.task = task or ("Browser work" if mode == "browser-only" else "Telegram delivery")
+        if any(not isinstance(value, str) or not value.strip() or any(c in value for c in "\n\r|")
+               for value in (self.apps, self.task)):
+            raise ValueError("Booking app and task must be single-line text")
+        self.estimate_seconds = estimate_seconds
+        if browser_compatible and not self.non_browser_apps(apps):
+            raise ValueError("Browser-compatible desktop work must target non-browser apps")
         self.board = home / "desktop-control.md"
         self.lock = home / ".desktop-control.edit.lock"
         self.board_command = home / ".local/bin/board"
         self._using_cli = False
         self._cli_claimed = False
+
+    @staticmethod
+    def browser_name(value):
+        if not isinstance(value, str):
+            raise ValueError("Browser must be a name")
+        value = value.strip().casefold()
+        aliases = {"google chrome": "chrome", "com.google.chrome": "chrome",
+                   "microsoft edge": "edge", "msedge": "edge",
+                   "brave browser": "brave"}
+        value = aliases.get(value, value)
+        if not re.fullmatch(r"[a-z][a-z0-9_-]*", value):
+            raise ValueError("Use a canonical browser name such as chrome")
+        return value
+
+    @staticmethod
+    def non_browser_apps(value):
+        if not isinstance(value, str) or not value.strip():
+            return False
+        value = value.strip().casefold()
+        if value in {"none", "all", "desktop", "*", "unknown"}:
+            return False
+        return not re.search(r"chrome|chromium|firefox|safari|edge|brave|opera|vivaldi|browser", value)
+
+    @staticmethod
+    def optional_field(text, name, default=None):
+        lines = re.findall(rf"^[ \t]*{re.escape(name)}\b[^\n]*$", text, re.M)
+        if len(lines) > 1:
+            raise BoardError(f"Ambiguous board field: {name}")
+        if not lines:
+            return default
+        prefix = f"{name}: "
+        if not lines[0].startswith(prefix):
+            raise BoardError(f"Malformed board field: {name}")
+        return lines[0][len(prefix):]
+
+    @classmethod
+    def browser_compatibility(cls, text):
+        value = cls.optional_field(text, "Browser-compatible", "no")
+        if value not in {"yes", "no"}:
+            raise BoardError("Unrecognized browser compatibility")
+        return value == "yes"
+
+    @classmethod
+    def browser_claims(cls, text):
+        raw = cls.optional_field(text, "Browser-only claims", "[]")
+        try:
+            claims = json.loads(raw, object_pairs_hook=unique_json_object)
+        except (ValueError, TypeError) as exc:
+            raise BoardError("Cannot safely read browser-only claims") from exc
+        if not isinstance(claims, list):
+            raise BoardError("Browser-only claims must be a list")
+        browsers = set()
+        for claim in claims:
+            if (not isinstance(claim, dict) or set(claim) !=
+                    {"owner", "browser", "task", "started", "expected_finish"}
+                    or any(not isinstance(v, str) or not v.strip() or any(c in v for c in "\n\r|")
+                           for v in claim.values())):
+                raise BoardError("Unrecognized browser-only claim")
+            try:
+                browser = cls.browser_name(claim["browser"])
+            except ValueError as exc:
+                raise BoardError("Unrecognized browser-only claim") from exc
+            if browser != claim["browser"] or browser in browsers:
+                raise BoardError("Duplicate or noncanonical browser-only claim")
+            browsers.add(browser)
+        return claims
+
+    def browser_slot_available(self, text):
+        compatible = self.browser_compatibility(text)
+        status, owner = self.field(text, "Status"), self.field(text, "Owner")
+        if status == "FREE":
+            if owner not in {"none", "—", ""}:
+                raise BoardError("FREE board still has an owner; manual review needed")
+            return True
+        if status != "BUSY" or owner in {"none", "—", ""}:
+            raise BoardError("Unknown desktop ownership; manual review needed")
+        if owner == self.owner:
+            return True
+        return compatible and self.non_browser_apps(self.field(text, "Apps"))
+
+    def recover_browser_before_boot(self, text):
+        claims = self.browser_claims(text)
+        self.browser_compatibility(text)
+        boot = host_boot_time()
+        if boot is None:
+            return text
+        retained = [c for c in claims if not (
+            (started := aware_timestamp(c["started"])) is not None and started < boot)]
+        if len(retained) != len(claims):
+            self.write(text, "Recovered prior-boot browser-only claims; same-boot claims preserved.",
+                       **{"Browser-only claims": json.dumps(retained, separators=(",", ":"))})
+            return self.board.read_text()
+        return text
+
+    def try_claim_browser(self):
+        if self.uses_cli():
+            raise BoardError("Browser-only mode cannot edit an installed coordinator's generated view")
+        with self.edit() as text:
+            text = self.recover_before_boot(text)
+            text = self.recover_browser_before_boot(text)
+            claims = self.browser_claims(text)
+            for claim in claims:
+                if claim["browser"] == self.browser:
+                    if claim["owner"] == self.owner:
+                        raise BoardError("An earlier browser booking is still held; review before recovery")
+                    return False
+            if not self.browser_slot_available(text):
+                return False
+            now = datetime.now(timezone.utc)
+            # Preserve the existing desktop queue and scheduled windows. A new
+            # browser task must not jump an already waiting desktop operation.
+            for _, cells in self.reservations(text):
+                if cells[1] == self.owner:
+                    continue
+                if cells[2] == "NEXT":
+                    return False
+                try:
+                    start, end = [datetime.fromisoformat(v.strip()) for v in cells[2].split("/")]
+                    if start.tzinfo is None or end.tzinfo is None or end <= start:
+                        return False
+                except ValueError:
+                    return False
+                if start <= now + timedelta(seconds=90):
+                    return False
+            claims.append({"owner": self.owner, "browser": self.browser, "task": self.task,
+                           "started": now.isoformat(),
+                           "expected_finish": (now + timedelta(seconds=self.estimate_seconds)).isoformat()})
+            self.write(text, f"CLAIM browser-only — {self.browser}; desktop remains available.",
+                       **{"Browser-only claims": json.dumps(claims, separators=(",", ":"))})
+            return True
+
+    def verify_browser(self):
+        if self.uses_cli():
+            raise BoardError("Browser-only mode cannot edit an installed coordinator's generated view")
+        with self.edit() as text:
+            claims = self.browser_claims(text)
+            if not any(c["browser"] == self.browser and c["owner"] == self.owner for c in claims):
+                raise BoardError("Browser ownership changed; stopping browser interaction")
+            if not self.browser_slot_available(text):
+                raise BoardError("Exclusive desktop work is active; stop browser interaction")
+            self.reservations(text)
+
+    def release_browser(self):
+        if self.uses_cli():
+            raise BoardError("Browser-only mode cannot edit an installed coordinator's generated view")
+        with self.edit() as text:
+            claims = self.browser_claims(text)
+            self.browser_compatibility(text)
+            retained = [c for c in claims if not (c["browser"] == self.browser and c["owner"] == self.owner)]
+            if len(retained) == len(claims):
+                raise BoardError("Cannot release a browser owned by someone else")
+            self.write(text, f"RELEASE browser-only — {self.browser}; other claims preserved.",
+                       **{"Browser-only claims": json.dumps(retained, separators=(",", ":"))})
 
     def uses_cli(self):
         # The installed board is a generated view of SQLite, not a writable
@@ -180,8 +365,12 @@ class DesktopBooking:
     def write(self, text, message, **fields):
         now = datetime.now(timezone.utc).isoformat()
         for name, value in {**fields, "Updated": now}.items():
-            self.field(text, name)
-            text = re.sub(rf"^{re.escape(name)}: .*$", lambda _: f"{name}: {value}", text, flags=re.M)
+            if name in {"Browser-only claims", "Browser-compatible"} and self.optional_field(text, name) is None:
+                self.field(text, "Updated")
+                text = re.sub(r"^Updated: .*$", lambda m: m[0] + f"\n{name}: {value}", text, count=1, flags=re.M)
+            else:
+                self.field(text, name)
+                text = re.sub(rf"^{re.escape(name)}: .*$", lambda _: f"{name}: {value}", text, flags=re.M)
         text = text.rstrip() + f"\n\n- {now} — {self.owner}: {message}\n"
         with NamedTemporaryFile("w", dir=self.board.parent, delete=False) as handle:
             handle.write(text)
@@ -197,6 +386,10 @@ class DesktopBooking:
         Keep scheduled windows that still extend beyond boot and ambiguous rows.
         Installed board CLI leases remain exclusively under that CLI's control.
         """
+        # Validate additive ownership metadata before any recovery write. A
+        # malformed browser claim must never be silently treated as absent.
+        self.browser_claims(text)
+        self.browser_compatibility(text)
         boot = host_boot_time()
         if boot is None:
             return text
@@ -228,7 +421,7 @@ class DesktopBooking:
             self.write(text, f"Recovered prior-boot desktop coordination; previous owner {owner}; "
                        f"removed {removed} obsolete reservations; kernel boot {boot.isoformat()}.",
                        Status="FREE", Owner="none", Task="none", Apps="none", Started="none",
-                       **{"Expected finish": "none"})
+                       **{"Expected finish": "none", "Browser-compatible": "no"})
             return self.board.read_text()
         if removed:
             # Pruning obsolete queue entries must never release a live or
@@ -238,10 +431,13 @@ class DesktopBooking:
         return text
 
     def try_claim(self):
+        if self.mode == "browser-only":
+            return self.try_claim_browser()
         if self.uses_cli():
             return self.try_claim_cli()
         with self.edit() as text:
             text = self.recover_before_boot(text)
+            text = self.recover_browser_before_boot(text)
             status = self.field(text, "Status")
             owner = self.field(text, "Owner")
             if status not in {"BUSY", "FREE"}:
@@ -255,6 +451,19 @@ class DesktopBooking:
             now = datetime.now(timezone.utc)
             next_rows = [cells for _, cells in rows if cells[2] == "NEXT"]
             eligible = status == "FREE" and (not next_rows or next_rows[0][1] == self.owner)
+            browser_claims = self.browser_claims(text)
+            if (self.browser_compatible and status == "FREE" and browser_claims and next_rows
+                    and next_rows[0][1] != self.owner):
+                first = next_rows[0]
+                # A full-desktop waiter cannot proceed while another owner has
+                # the browser. It must not prevent independent Codex delivery.
+                # Preserve FIFO for compatible waiters and a browser owner's
+                # own requested desktop upgrade.
+                browser_owners = {c["owner"] for c in browser_claims}
+                if first[1] not in browser_owners and not first[3].endswith(" [browser-compatible]"):
+                    eligible = True
+            if not self.browser_compatible and any(c["owner"] != self.owner for c in browser_claims):
+                eligible = False
             for _, cells in rows:
                 if cells[2] == "NEXT":
                     continue
@@ -269,20 +478,24 @@ class DesktopBooking:
                     eligible = False  # Includes missed windows: never silently take over.
             if not eligible:
                 if not any(cells[1] == self.owner for _, cells in rows):
-                    row = f"| {now.isoformat()} | {self.owner} | NEXT | Deliver Telegram input | ChatGPT | 60 seconds |\n\n"
+                    queue_task = self.task + (" [browser-compatible]" if self.browser_compatible else "")
+                    row = f"| {now.isoformat()} | {self.owner} | NEXT | {queue_task} | {self.apps} | {self.estimate_seconds} seconds |\n\n"
                     text = text.replace("## Messages", row + "## Messages", 1)
                     self.write(text, "Reserved NEXT for Telegram delivery; waiting for desktop to be free.")
                 return False
             for line, cells in rows:
                 if cells[1] == self.owner:
                     text = text.replace(line + "\n", "", 1)
-            self.write(text, "CLAIM — Telegram delivery, ChatGPT, estimate 60 seconds.",
-                       Status="BUSY", Owner=self.owner, Task="Telegram delivery",
-                       Apps="ChatGPT", Started=now.isoformat(),
-                       **{"Expected finish": (now + timedelta(seconds=60)).isoformat()})
+            self.write(text, f"CLAIM — {self.task}, {self.apps}, estimate {self.estimate_seconds} seconds.",
+                       Status="BUSY", Owner=self.owner, Task=self.task,
+                       Apps=self.apps, Started=now.isoformat(),
+                       **{"Expected finish": (now + timedelta(seconds=self.estimate_seconds)).isoformat(),
+                          "Browser-compatible": "yes" if self.browser_compatible else "no"})
             return True
 
     def verify(self):
+        if self.mode == "browser-only":
+            return self.verify_browser()
         if self.uses_cli():
             leases = self.cli_leases()
             if (not self._cli_claimed or len(leases) != 1
@@ -294,26 +507,41 @@ class DesktopBooking:
         with self.edit() as text:
             if self.field(text, "Status") != "BUSY" or self.field(text, "Owner") != self.owner:
                 raise BoardError("Desktop ownership changed; stopping UI interaction")
+            claims = self.browser_claims(text)
+            compatible = self.browser_compatibility(text)
+            if self.browser_compatible:
+                if not compatible or not self.non_browser_apps(self.field(text, "Apps")):
+                    raise BoardError("Browser-compatible desktop scope changed; stopping UI interaction")
+            elif any(c["owner"] != self.owner for c in claims):
+                raise BoardError("Browser is reserved; exclusive desktop interaction stopped")
             self.reservations(text)
 
     def release(self):
+        if self.mode == "browser-only":
+            return self.release_browser()
         if self.uses_cli():
             self.verify()
             self.cli("release", "desktop", "--note", "Telegram UI operation finished; desktop FREE.")
             self._cli_claimed = False
             return
         with self.edit() as text:
+            self.browser_claims(text)
+            self.browser_compatibility(text)
             if self.field(text, "Status") != "BUSY" or self.field(text, "Owner") != self.owner:
                 raise BoardError("Cannot release a desktop owned by someone else")
             self.write(text, "RELEASE — Telegram UI operation finished; desktop FREE.",
                        Status="FREE", Owner="none", Task="none", Apps="none", Started="none",
-                       **{"Expected finish": "none"})
+                       **{"Expected finish": "none", "Browser-compatible": "no"})
 
     def cancel_reservation(self):
+        if self.mode == "browser-only":
+            return
         if self.uses_cli():
             self.cli("queue", "desktop", "--leave")
             return
         with self.edit() as text:
+            self.browser_claims(text)
+            self.browser_compatibility(text)
             changed = False
             for line, cells in self.reservations(text):
                 if cells[1] == self.owner:
@@ -330,7 +558,7 @@ class DesktopBooking:
                 await asyncio.sleep(2)
             claimed = True
             self.verify()
-            async with asyncio.timeout(55):
+            async with asyncio.timeout(None if self.mode == "browser-only" else 55):
                 yield
         finally:
             if claimed:

@@ -77,7 +77,9 @@ class SharedDesktopClient(CurrentDesktopClient):
         kwargs.setdefault("task_titles", {})
         super().__init__(**kwargs)
         self.allowed_thread_ids = set(kwargs["task_titles"] if allowed_thread_ids is None else allowed_thread_ids)
-        self.booking = DesktopBooking(booking_owner)
+        # This adapter targets the Codex app through its own endpoint. It never
+        # drives the browser reserved by another agent or shared OS input.
+        self.booking = DesktopBooking(booking_owner, browser_compatible=True)
         self._ui_lock = asyncio.Lock()
         self._lease_task = None
         self._waiting_for_desktop = False

@@ -77,3 +77,40 @@ If an outgoing folder needs approval, send the owner the exact folder, destinati
 Busy follow-ups enter the app's native queue and run after the current response. Preserve the original objective while incorporating queued corrections and approvals. If a later message resolves a blocker, act on it instead of repeating the old blocker.
 
 The bridge manages reactions and typing: 😴 means saved and waiting in the bridge or app queue, 👀 means the exact message is confirmed in an agent turn, and 👌 means its final reply was delivered. Seen is a delivery receipt, not proof of understanding or completion. Do not send these markers manually.
+
+## Browser-only booking in the existing desktop system
+
+Use the existing bridge booking helper and the same `~/desktop-control.md` file. No separate Board installation or resource service is needed. Browser-only work must not hold the full desktop for the whole task.
+
+Resolve this bridge's root through `bridges.json`, then use its Python environment and helper:
+
+```python
+from codex_telegram_bridge.desktop_booking import DesktopBooking
+
+booking = DesktopBooking(
+    "script:my-browser-task",
+    mode="browser-only",
+    browser="chrome",
+    task="Browser work",
+    estimate_seconds=3000,
+)
+if not booking.try_claim():
+    # The requested browser or exclusive desktop is in use. Wait or do other work.
+    # Do not steal a claim or switch to an uncoordinated route.
+    raise RuntimeError("Browser currently reserved")
+try:
+    booking.verify()  # Recheck before each browser input batch.
+    # Work only in the reserved browser using app/tab-targeted controls.
+finally:
+    booking.release()
+```
+
+Use a unique task owner and a canonical browser name. Chrome profiles share the `chrome` booking; they are not independent native apps. Another owner cannot use the same browser simultaneously. Other browsers can have their own browser-only bookings. A finish estimate is advisory and never expires an owner. Verify/release the exact owner and browser; do not edit another claim or overwrite the desktop header manually.
+
+The helper records browser claims separately from the existing full-desktop `Status`/`Owner` fields. The bridge's Codex composer/queue adapter explicitly uses browser-compatible, app-bound control, so Telegram input can be delivered while a browser-only claim remains held. Other app-bound work can opt into `DesktopBooking(owner, browser_compatible=True, apps="App name", task="...")` only when it does not touch reserved browsers or shared desktop input. Compatible callers still serialize use of the desktop slot and respect its real owner and reservations.
+
+For shared keyboard/mouse/focus, system clipboard operations, OS dialogs, or a shared-screen capture, acquire a short ordinary `DesktopBooking(owner, apps="desktop", task="...")` claim. Keep the browser claim as well, and release the full-desktop claim immediately afterward. A full-desktop upgrade waits for other browser owners; it must not interrupt them. Browser-only mode is for app/tab-targeted work, not permission to drive other apps or bypass a genuine exclusive desktop owner.
+
+Telegram API sends, connectors, local files and reasoning need neither claim. Do not hold a full-desktop lease while researching, thinking or waiting for a Telegram reply. Use the task's original bounded run deadline; booking estimates do not extend it. Missing, malformed or ambiguous ownership stops only the affected UI action. Generated coordinator views continue to use their existing adapter; never write legacy fields into them.
+
+This is cooperative scheduling, not an OS security boundary. It changes neither business authorization, account permissions, file sharing nor native tool confirmation requirements.
