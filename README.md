@@ -49,6 +49,8 @@ If no board system exists, and you have verified nobody is using the desktop, cr
 
 This refuses to overwrite an existing board or replace an installed board CLI. Every other desktop user must also follow its claims/reservations/releases. It is cooperative coordination, not an OS security boundary. A missing or ambiguous board stops desktop input.
 
+On hosts using the Board browser-reservation protocol, agents can reserve `browser:chrome` or another canonical browser resource for background browser automation, leaving desktop free for the bridge and other apps. Shared focus, keyboard/mouse input, OS dialogs or shared-screen capture still need a short desktop claim; a desktop holder must leave reserved browsers untouched. This policy belongs to the shared resource skills, with a cross-reference in the Telegram skill. Older board installations need browser-resource support before agents use these names.
+
 Background app and listener startup do not wait for the desktop board. Only operations that navigate, type or click in the app acquire a short desktop booking. For the legacy Markdown board, the bridge can retire a claim and obsolete reservations only when the kernel confirms that their timestamps precede the current macOS boot. A missed finish estimate never expires a same-boot claim. Unknown timestamps fail closed, future reservations survive, and an installed board CLI manages its own leases.
 
 ### Complete each agent's setup

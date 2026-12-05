@@ -77,3 +77,9 @@ If an outgoing folder needs approval, send the owner the exact folder, destinati
 Busy follow-ups enter the app's native queue and run after the current response. Preserve the original objective while incorporating queued corrections and approvals. If a later message resolves a blocker, act on it instead of repeating the old blocker.
 
 The bridge manages reactions and typing: 😴 means saved and waiting in the bridge or app queue, 👀 means the exact message is confirmed in an agent turn, and 👌 means its final reply was delivered. Seen is a delivery receipt, not proof of understanding or completion. Do not send these markers manually.
+
+## Browser and desktop reservations
+
+Shared-resource reservations belong to the host's Board and Desktop Control Sharing skills, not Telegram routing. On hosts with that protocol installed, reserve `browser:chrome` (or its canonical browser ID) for background browser control; leave desktop and other browsers available. Shared focus/input, OS dialogs and shared-screen capture still require a separate `desktop` claim, plus the browser claim when applicable. Release desktop after that step and respect other owners' browser reservations. Do not hold desktop for an entire browser task just because its window is visible.
+
+The bridge's Codex composer/queue interaction needs desktop, not the browser reserved by a different agent. Telegram API sends and background connector/file work need neither reservation. These rules reduce desktop contention; they do not change sender permissions, routing or OS/tool restrictions.
