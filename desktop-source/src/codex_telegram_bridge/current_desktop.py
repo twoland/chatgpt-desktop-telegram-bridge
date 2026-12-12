@@ -125,6 +125,14 @@ class CurrentDesktopClient(CodexDesktopClient):
         self.sessions_path = sessions_path or Path.home() / ".codex/sessions"
         self._readers = {}
 
+    async def close(self):
+        try:
+            await super().close()
+        finally:
+            for reader in self._readers.values():
+                reader.close()
+            self._readers.clear()
+
     async def wait_until_task_index_ready(self):
         # The debug endpoint can appear before the app has rendered its sidebar.
         # Preserve a bounded wait rather than exiting on that first empty frame.

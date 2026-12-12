@@ -16,6 +16,7 @@ dependencies = [
   "httpx>=0.28,<1.0",
   "telegramify-markdown>=1.1.2,<2.0",
   "websockets>=15.0,<16.0",
+  "zstandard>=0.23,<1.0",
 ]
 keywords = ["codex", "telegram", "bot", "bridge", "openai"]
 classifiers = [

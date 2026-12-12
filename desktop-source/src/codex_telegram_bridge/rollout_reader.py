@@ -8,6 +8,9 @@ from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
+import zstandard
+from .compressed_rollout import archive_tail, open_rollout
+
 
 class RolloutError(RuntimeError):
     pass
@@ -25,7 +28,19 @@ class RolloutReader:
         UUID(thread_id)  # The filename pattern must never contain glob metacharacters.
         self.thread_id = thread_id
         self.sessions = sessions
-        self.path, meta = self._find_transcript()
+        self.source_path, meta = self._find_transcript()
+        self._archive_cache = None
+        self._source_signature = self._signature(self.source_path)
+        self.path = self.source_path
+        if self.source_path.suffix == '.zst':
+            try:
+                self.path, self._archive_cache = archive_tail(
+                    self.source_path, tail_bytes=self.MAX_TAIL, max_line=self.MAX_LINE)
+            except (zstandard.ZstdError, ValueError) as exc:
+                raise RolloutError("Cannot read compressed task transcript") from exc
+            if self._source_signature != self._signature(self.source_path):
+                self.close()
+                raise RolloutError("Compressed task transcript changed while reading; retry")
         self._next_discovery_at = time.monotonic() + self.DISCOVERY_INTERVAL
         self.cwd = meta.get("cwd")
         self.turns: OrderedDict[str, dict] = OrderedDict()
@@ -54,18 +69,28 @@ class RolloutReader:
         # <thread UUID>_<session UUID>.jsonl instead. Both retain the task's
         # identity in session_meta. Never infer identity from a substring or
         # choose by mtime: an older file may be touched after the continuation.
-        paths = list(self.sessions.glob(f"*/*/*/rollout-*-{self.thread_id}.jsonl"))
-        for path in self.sessions.glob(f"*/*/*/rollout-*-{self.thread_id}_*.jsonl"):
-            suffix = path.stem.rsplit(f"{self.thread_id}_", 1)[-1]
-            try:
-                UUID(suffix)
-            except ValueError:
-                continue
-            paths.append(path)
+        paths = {}
+        for ending in (".jsonl.zst", ".jsonl"):
+            for path in self.sessions.glob(f"*/*/*/rollout-*-{self.thread_id}*{ending}"):
+                stem = path.name.removesuffix('.zst').removesuffix('.jsonl')
+                suffix = stem.rsplit(self.thread_id, 1)[-1]
+                if suffix:
+                    try:
+                        if not suffix.startswith('_'):
+                            continue
+                        UUID(suffix[1:])
+                    except ValueError:
+                        continue
+                # The app may restore the same archive to its original filename.
+                # Prefer that live copy, without treating it as another session.
+                paths[str(path).removesuffix('.zst')] = path
         candidates = []
-        for path in paths:
-            with path.open("rb") as handle:
-                row = json.loads(handle.readline(self.MAX_LINE))
+        for path in paths.values():
+            try:
+                with open_rollout(path) as handle:
+                    row = json.loads(handle.readline(self.MAX_LINE))
+            except zstandard.ZstdError as exc:
+                raise RolloutError("Cannot read compressed task transcript metadata") from exc
             meta = row.get("payload", {})
             if row.get("type") != "session_meta" or meta.get("id") != self.thread_id:
                 raise RolloutError("Transcript identity does not match the registered task")
@@ -88,6 +113,16 @@ class RolloutReader:
             raise RolloutError("Ambiguous task transcript continuations")
         return dated[-1][1], dated[-1][2]
 
+    @staticmethod
+    def _signature(path):
+        stat = path.stat()
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    def close(self):
+        if self._archive_cache is not None:
+            self._archive_cache.cleanup()
+            self._archive_cache = None
+
     def expand_history(self):
         """Recover older pending receipts after restart, within the existing cap."""
         if self.history_start == 0 or self.history_window >= self.MAX_TAIL:
@@ -107,7 +142,8 @@ class RolloutReader:
     def refresh(self):
         if time.monotonic() >= self._next_discovery_at:
             path, _ = self._find_transcript()
-            if path != self.path:
+            if (path != self.source_path or
+                    (path.suffix == '.zst' and self._signature(path) != self._source_signature)):
                 # Build and validate the replacement before changing this
                 # reader. A not-yet-started continuation must fail closed.
                 newer = type(self)(self.thread_id, self.sessions)
@@ -122,6 +158,7 @@ class RolloutReader:
                 while len(turns) > self.KEEP_TURNS:
                     turns.popitem(last=False)
                 newer.turns = turns
+                self.close()
                 self.__dict__.update(newer.__dict__)
             self._next_discovery_at = time.monotonic() + self.DISCOVERY_INTERVAL
         return self._refresh_current()

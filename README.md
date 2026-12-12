@@ -150,6 +150,10 @@ Use a subset of days for a weekly or weekday schedule. Restart the listener afte
 Missing or failed usage checks are reported as unavailable, never as zero usage. Safe send failures retry with exponential backoff; ambiguous sends are held to prevent duplicates. A report left pending beyond its calendar day expires. Delivery state survives restarts; changing the time during a day does not send a second report for that date. Set `usage_reports_enabled = false` to stop reports.
 
 
+### Compressed local transcripts
+
+The reply tracker supports both active `.jsonl` transcripts and compressed `.jsonl.zst` archives created by newer desktop builds. It verifies the registered chat identity, keeps only a private bounded tail cache, and switches back to the live transcript when the app restores it. It does not expand or modify files in the Codex session directory. Upgrade the Python dependencies with the source update so the `zstandard` reader is installed.
+
 ### Agent missing from the desktop sidebar
 
 The input adapter selects registered tasks through their visible sidebar entries. A collapsed, filtered or otherwise unrendered task can prevent delivery while Telegram and the desktop connection remain online. The bridge keeps the message, sends one specific notice, and waits 60 seconds between selection retries without counting them as failed sends. Open the assigned agent or make its sidebar entry visible. Previously uncertain submissions remain in reconciliation; opening the task does not authorize a duplicate send.
