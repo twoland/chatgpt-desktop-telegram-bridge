@@ -42,6 +42,10 @@ class DesktopClientError(RuntimeError):
     pass
 
 
+class DesktopConnectionUnavailableError(DesktopClientError):
+    """The app's local input endpoint is offline; no submission was attempted."""
+
+
 class DesktopTaskNotVisibleError(DesktopClientError):
     """The registered task cannot be selected through the visible sidebar."""
 
@@ -595,7 +599,7 @@ class CodexDesktopClient:
     async def _ensure_page_connection(self) -> None:
         target = await self._fetch_primary_page_target()
         if target is None:
-            raise DesktopClientError(
+            raise DesktopConnectionUnavailableError(
                 "Desktop debugging is unavailable. Quit and reopen ChatGPT using open_desktop_for_telegram.command. "
                 "The bridge will not launch a second app or change your profile."
             )

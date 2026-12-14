@@ -13,6 +13,7 @@ from .desktop_client import DesktopTaskNotVisibleError, DesktopClientError, Desk
 from .formatting import render_markdown_chunks
 from .state import QueuedInput
 from .telegram_api import SentMessage, TelegramApiError
+from .desktop_client import DesktopConnectionUnavailableError
 
 logger = logging.getLogger(__name__)
 OUTPUT = ContextVar('telegram_output', default=None)
@@ -209,6 +210,33 @@ class RetryDeliveryMixin:
                 await self._defer_input(thread, job, 'confirmation pending', increment=False)
                 return
             await self._confirm_input(thread, job, conversation, match)
+        except DesktopConnectionUnavailableError:
+            if job is None:
+                job = next((p for p in thread.queued_inputs if p.phase != 'native_queued'), None)
+            if job is None:
+                return
+            if attempt_counted:
+                job.attempts -= 1
+            job.desktop_wait_since = 0
+            job.next_attempt_at = time.time() + 30
+            notify = not job.connection_notice_sent
+            job.connection_notice_sent = True  # Persist before sending, including uncertain sends.
+            await self._save_state()
+            if notify:
+                logger.warning('Desktop input connection offline (task=%s, message=%s, phase=%s)',
+                               thread.thread_id, input_key(job), job.phase)
+                detail = ('Delivery has not been confirmed.' if job.phase == 'verify'
+                          else 'It has not reached the agent yet.')
+                sent = await self._send_with_reply_mode(thread, source_message_id=job.message_id,
+                    send=lambda target: self._safe_send_message(chat_id=job.chat_id,
+                        reply_to_message_id=target,
+                        text='Your message is saved, but the desktop input connection is offline. '
+                             + detail + ' The Mac owner needs to reopen the desktop app using '
+                             'open_desktop_for_telegram.command after saving drafts and finishing active work. '
+                             'The bridge will retry automatically; no need to resend.'))
+                if sent:
+                    self.state.bind_message_reference(sent.chat_id, sent.message_id, thread.thread_id)
+                    await self._save_state()
         except DesktopTaskNotVisibleError:
             job.desktop_wait_since = 0
             if attempt_counted:

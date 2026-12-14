@@ -12,6 +12,7 @@ from .desktop_client import (
     TERMINAL_TURN_STATUSES,
     CodexDesktopClient,
     DesktopClientError,
+    DesktopConnectionUnavailableError,
     DesktopConversation,
     DesktopConversationSummary,
     DesktopDraftConflictError,
@@ -103,14 +104,19 @@ class BridgeApp:
         self._state_lock = asyncio.Lock()
 
     async def run(self) -> None:
-        session = await self.desktop.start()
-        logger.info(
-            "Connected to Codex Desktop (title=%s, page=%s, debugger=%s)",
-            session.page_title,
-            session.page_url,
-            session.debugger_url,
-        )
-        await self.desktop.wait_until_task_index_ready()
+        try:
+            session = await self.desktop.start()
+            logger.info(
+                "Connected to Codex Desktop (title=%s, page=%s, debugger=%s)",
+                session.page_title,
+                session.page_url,
+                session.debugger_url,
+            )
+            await self.desktop.wait_until_task_index_ready()
+        except DesktopConnectionUnavailableError:
+            # Keep receiving/saving Telegram messages and sending notices while
+            # the operator restores the app endpoint. Never quit the app here.
+            logger.warning("Desktop input connection offline; Telegram will remain available")
         try:
             bot = await self._connect_telegram()
         except BaseException:

@@ -20,6 +20,7 @@ class QueuedInput:
     native_queue_id: str | None = None
     desktop_wait_since: float = 0
     desktop_notice_sent: bool = False
+    connection_notice_sent: bool = False
 
 
 @dataclass(slots=True)

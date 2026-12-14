@@ -154,6 +154,10 @@ Missing or failed usage checks are reported as unavailable, never as zero usage.
 
 The reply tracker supports both active `.jsonl` transcripts and compressed `.jsonl.zst` archives created by newer desktop builds. It verifies the registered chat identity, keeps only a private bounded tail cache, and switches back to the live transcript when the app restores it. It does not expand or modify files in the Codex session directory. Upgrade the Python dependencies with the source update so the `zstandard` reader is installed.
 
+### Desktop input connection offline
+
+If the desktop app is reopened without its local debugging endpoint, Telegram messages can still be received but cannot be submitted. The listener stays online, saves inputs, and sends one explicit offline notice for the waiting message instead of treating the outage as an agent delay. After saving drafts and finishing active work, quit the desktop app normally and reopen it through `open_desktop_for_telegram.command`. Saved inputs retry automatically; uncertain submissions remain in reconciliation and are never blindly resent. The bridge does not quit the app or change profiles automatically.
+
 ### Agent missing from the desktop sidebar
 
 The input adapter selects registered tasks through their visible sidebar entries. A collapsed, filtered or otherwise unrendered task can prevent delivery while Telegram and the desktop connection remain online. The bridge keeps the message, sends one specific notice, and waits 60 seconds between selection retries without counting them as failed sends. Open the assigned agent or make its sidebar entry visible. Previously uncertain submissions remain in reconciliation; opening the task does not authorize a duplicate send.
