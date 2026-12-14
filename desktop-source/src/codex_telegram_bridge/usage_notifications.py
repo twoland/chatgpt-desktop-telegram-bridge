@@ -187,7 +187,8 @@ class UsageNotifications:
         entry["attempts"] = int(entry.get("attempts", 0)) + 1
         await self.save()  # Persist before the consequential send.
         try:
-            sent = await self.send(chat_id=self.owner, text=entry["text"])
+            options = {"entities": entry["entities"]} if entry.get("entities") else {}
+            sent = await self.send(chat_id=self.owner, text=entry["text"], **options)
         except TelegramApiError as exc:
             if exc.uncertain:
                 entry["status"] = "uncertain"

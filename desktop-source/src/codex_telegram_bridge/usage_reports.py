@@ -47,6 +47,7 @@ def report_text(payload, now):
     if weekly is None and number(minutes) and minutes > 0:
         title = f"{minutes / 60:g}-hour quota" if minutes % 60 == 0 else f"{minutes:g}-minute quota"
     average = "unavailable"
+    trend = "unavailable"
     reset_text = "unavailable"
     if number(reset) and 0 < reset < 253402300800:
         try:
@@ -55,6 +56,14 @@ def report_text(payload, now):
             reset_text = when.strftime("%a %d %b, %H:%M %Z") + f" ({reset_countdown(remaining)})"
             if number(minutes) and minutes > 0 and remaining > 0:
                 elapsed = minutes * 60 - remaining
+                if weekly is not None and 0 <= elapsed < 7 * 86400:
+                    baseline = 100 * elapsed / (7 * 86400)
+                    if used < baseline - 10:
+                        trend = "low usage 🔵"
+                    elif used > baseline + 5:
+                        trend = "high usage 🔴"
+                    else:
+                        trend = "on track ✅"
                 # Hide the rate until one full 24-hour day of this window has elapsed.
                 if number(elapsed) and 0 <= elapsed < 86400:
                     average = None
@@ -66,8 +75,17 @@ def report_text(payload, now):
     average_line = f"Average daily usage: {average}\n" if average is not None else ""
     return ("Daily Codex usage check\n\n"
             f"{title} used: {used_text}\n"
-            f"{average_line}\n"
+            f"{average_line}"
+            f"Trend: {trend}\n\n"
             f"Reset: {reset_text}")
+
+
+def report_entities(text):
+    """Use Telegram's native bold entity; offsets count UTF-16 code units."""
+    start = text.index("\nTrend: ") + 1
+    line = text[start:].split("\n", 1)[0]
+    return [{"type": "bold", "offset": len(text[:start].encode("utf-16-le")) // 2,
+             "length": len(line.encode("utf-16-le")) // 2}]
 
 
 class UsageReports(UsageNotifications):
@@ -107,8 +125,10 @@ class UsageReports(UsageNotifications):
                 logger.warning("Daily usage data unavailable (%s)", type(exc).__name__)
                 payload = None
             self.data["last_date"] = today
+            text = report_text(payload, now)
             self.data["notice"] = {
-                "kind": "daily", "date": today, "text": report_text(payload, now),
+                "kind": "daily", "date": today, "text": text,
+                "entities": report_entities(text),
                 "status": "pending", "attempts": 0,
             }
             await self.save()

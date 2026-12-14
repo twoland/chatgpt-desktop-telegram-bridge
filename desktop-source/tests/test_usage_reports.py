@@ -8,7 +8,7 @@ import pytest
 from codex_telegram_bridge.config import AppConfig, BridgeConfig, DesktopConfig, TelegramConfig, load_config
 from codex_telegram_bridge.state import BridgeState
 from codex_telegram_bridge.telegram_api import TelegramApiError
-from codex_telegram_bridge.usage_reports import UsageReports, report_text
+from codex_telegram_bridge.usage_reports import UsageReports, report_text, report_entities
 
 
 ZONE = ZoneInfo("America/New_York")
@@ -47,7 +47,7 @@ async def test_due_private_account_summary_once_and_restart(reporter):
     await r.tick()
     r.send.assert_awaited_once()
     args = r.send.call_args.kwargs
-    assert args['chat_id'] == 123 and set(args) == {'chat_id', 'text'}
+    assert args['chat_id'] == 123 and set(args) == {'chat_id', 'text', 'entities'}
     assert args['text'].startswith('Daily Codex usage check\n\nWeekly quota used: 48%')
     assert '5-hour' not in args['text']
     assert 'Average daily usage: unavailable' in args['text']
@@ -248,7 +248,8 @@ def test_requested_layout_and_elapsed_window_average():
     assert report_text(weekly_payload(12, reset), now) == (
         'Daily Codex usage check\n\n'
         'Weekly quota used: 12%\n'
-        'Average daily usage: 6.0%\n\n'
+        'Average daily usage: 6.0%\n'
+        'Trend: low usage 🔵\n\n'
         'Reset: Mon 08 Jun, 12:00 EDT (in 5 days)')
 
 
@@ -292,7 +293,8 @@ def test_average_line_hidden_during_first_full_day(elapsed):
     now = datetime.fromisoformat('2026-06-03T12:00:00-04:00')
     text = report_text(weekly_payload(12, now.timestamp()+7*86400-elapsed), now)
     assert 'Average daily usage' not in text
-    assert 'Weekly quota used: 12%\n\nReset:' in text
+    assert 'Weekly quota used: 12%\nTrend: ' in text
+    assert '\n\nReset:' in text
 
 
 @pytest.mark.parametrize('elapsed, expected', [(86400, '12.0%'), (86401, '12.0%'), (2*86400, '6.0%')])
@@ -306,3 +308,52 @@ def test_first_day_boundary_uses_elapsed_hours_across_spring_dst():
     start = datetime(2026, 3, 7, 12, tzinfo=ZONE)
     now = datetime(2026, 3, 8, 12, tzinfo=ZONE)  # 23 elapsed hours, despite new calendar date.
     assert 'Average daily usage' not in report_text(weekly_payload(12, start.timestamp()+7*86400), now)
+
+
+@pytest.mark.parametrize('used, expected', [
+    (39.999, 'low usage 🔵'), (40, 'on track ✅'),
+    (50, 'on track ✅'), (55, 'on track ✅'), (55.001, 'high usage 🔴'),
+])
+def test_trend_thresholds_are_inclusive_percentage_points(used, expected):
+    now = datetime.fromisoformat('2026-06-03T12:00:00-04:00')
+    # Half a week elapsed: baseline 50%, inclusive on-track band 40–55%.
+    text = report_text(weekly_payload(used, now.timestamp() + 3.5 * 86400), now)
+    assert f'Trend: {expected}' in text
+    assert '**' not in text  # Bold is carried by native Telegram entities.
+    entity, = report_entities(text)
+    encoded = text.encode('utf-16-le')
+    bold = encoded[entity['offset']*2:(entity['offset']+entity['length'])*2].decode('utf-16-le')
+    assert entity['type'] == 'bold' and bold == f'Trend: {expected}'
+
+
+def test_trend_uses_fractional_day_from_actual_reset_and_shows_on_first_day():
+    now = datetime.fromisoformat('2026-06-03T12:00:00-04:00')
+    # 0.7 elapsed days: baseline 10%, on-track band 0–15%.
+    text = report_text(weekly_payload(16, now.timestamp() + 6.3 * 86400), now)
+    assert 'Trend: high usage 🔴' in text
+    assert 'Average daily usage' not in text
+
+
+@pytest.mark.parametrize('minutes, remaining', [
+    (10080, 0), (10080, -1), (10080, 7*86400+1), (300, 3600),
+])
+def test_trend_does_not_classify_stale_inconsistent_or_short_window(minutes, remaining):
+    now = datetime.fromisoformat('2026-06-03T12:00:00-04:00')
+    text = report_text(weekly_payload(30, now.timestamp()+remaining, minutes), now)
+    assert 'Trend: unavailable' in text
+
+
+async def test_bold_entities_survive_daily_report_retry_and_restart(reporter):
+    r = reporter
+    r.test_clock[0] += 60
+    r.send.side_effect = TelegramApiError('busy', retryable=True, retry_after=120)
+    await r.tick()
+    expected = r.send.call_args.kwargs
+    assert expected['entities'] == report_entities(expected['text'])
+    restarted_send = AsyncMock(return_value=SimpleNamespace(message_id=89))
+    restarted = UsageReports(r.config, BridgeState.load(r.config.bridge.state_path),
+        send=restarted_send, save=AsyncMock(), read=r.read, clock=r.clock)
+    r.test_clock[0] += 120
+    await restarted.tick()
+    assert restarted_send.call_args.kwargs == expected
+    assert r.read.await_count == 1
