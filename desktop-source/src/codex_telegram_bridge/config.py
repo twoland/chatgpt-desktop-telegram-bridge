@@ -55,6 +55,8 @@ class BridgeConfig:
     log_path: Path | None = None
     protocol_log_path: Path | None = None
     console_log: bool = False
+    approval_notifications: bool = True
+    approval_poll_interval_seconds: float = 10
     usage_notifications: bool = True
     usage_poll_interval_seconds: float = 60
     usage_command: list[str] | None = None
@@ -66,6 +68,8 @@ class BridgeConfig:
     log_backup_count: int = DEFAULT_LOG_BACKUP_COUNT
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.approval_poll_interval_seconds) or self.approval_poll_interval_seconds < 5:
+            raise ValueError("bridge.approval_poll_interval_seconds must be at least 5 seconds")
         if not isinstance(self.usage_reports_time, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", self.usage_reports_time):
             raise ValueError("bridge.usage_reports_time must be HH:MM (24-hour)")
         try:
@@ -147,6 +151,8 @@ def load_config(path: Path | None) -> AppConfig:
         log_path=_expand_path(bridge_raw.get("log_path", log_dir / "bridge.log")),
         protocol_log_path=_expand_path(bridge_raw.get("protocol_log_path", log_dir / "protocol.log")),
         console_log=bool(bridge_raw.get("console_log", False)),
+        approval_notifications=bool(bridge_raw.get("approval_notifications", True)),
+        approval_poll_interval_seconds=float(bridge_raw.get("approval_poll_interval_seconds", 10)),
         usage_notifications=bool(bridge_raw.get("usage_notifications", True)),
         usage_poll_interval_seconds=float(bridge_raw.get("usage_poll_interval_seconds", 60)),
         usage_command=bridge_raw.get("usage_command"),
@@ -198,7 +204,10 @@ protocol_log_level = "DEBUG"
 log_path = "~/.local/state/codex-telegram-bridge/logs/bridge.log"
 protocol_log_path = "~/.local/state/codex-telegram-bridge/logs/protocol.log"
 console_log = false
-# Read-only quota notices go only to an explicitly paired private owner chat.
+# Read-only approval alerts go only to an explicitly paired private owner chat.
+approval_notifications = true
+approval_poll_interval_seconds = 10
+# Read-only quota notices use that same private owner destination.
 usage_notifications = true
 usage_poll_interval_seconds = 60
 # Optional daily shared-account usage report, private owner DM only.

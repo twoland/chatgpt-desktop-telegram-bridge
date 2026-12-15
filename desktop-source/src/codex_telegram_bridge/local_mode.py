@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from .bridge import BridgeApp
+from .approval_notifications import ApprovalNotificationMixin
 from .chat_routing import ChatRouting, REPLY_MODES, with_reply_mode, save_routing
 from .desktop_booking import BoardError, DesktopBooking
 from .desktop_client import CodexDesktopClient, DesktopClientError, DesktopBusyError
@@ -165,7 +166,7 @@ class SharedDesktopClient(CurrentDesktopClient):
         raise DesktopClientError("Review and answer this approval in the desktop app")
 
 
-class LocalBridgeApp(DeliveryReactionsMixin, TypingIndicatorMixin, RetryDeliveryMixin, BridgeApp):
+class LocalBridgeApp(ApprovalNotificationMixin, DeliveryReactionsMixin, TypingIndicatorMixin, RetryDeliveryMixin, BridgeApp):
     def __init__(self, config, state):
         if config.bridge.allow_first_private_chat or not config.telegram.primary_chat_id:
             raise ValueError("Pair an exact private Telegram chat before starting")

@@ -16,6 +16,7 @@ from .desktop_client import (
     _raise_if_thread_turn_is_active,
 )
 from .rollout_reader import RolloutError, RolloutReader
+from .approval_notifications import approval_status_js
 
 
 # Fail closed if the installed app's alternate follow-up handler changes. This
@@ -165,6 +166,13 @@ class CurrentDesktopClient(CodexDesktopClient):
             raise DesktopClientError(f"Cannot read the registered task transcript: {exc}") from exc
         return self._parse_conversation({"id": thread_id, "title": self.task_titles[thread_id], "cwd": reader.cwd,
             "hostId": "local", "source": "desktop", "turns": turns, "requests": []})
+
+    async def read_approval_statuses(self):
+        statuses = await self._eval_json(approval_status_js(self.task_titles))
+        if not isinstance(statuses, dict):
+            raise DesktopClientError("Desktop approval status is unavailable")
+        return {key: value for key, value in statuses.items()
+                if key in self.task_titles and type(value) is bool}
 
     async def _current_thread_id(self):
         index = await self._eval_json(INDEX_JS) or {}
