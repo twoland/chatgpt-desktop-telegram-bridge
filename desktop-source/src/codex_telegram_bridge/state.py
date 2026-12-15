@@ -58,6 +58,7 @@ class BridgeState:
     message_bindings: dict[str, str] = field(default_factory=dict)
     threads: dict[str, ThreadState] = field(default_factory=dict)
     approval_cleanup_messages: list[ApprovalCleanupMessage] = field(default_factory=list)
+    desktop_recovery: dict[str, Any] = field(default_factory=dict)
     approval_notifications: dict[str, dict[str, Any]] = field(default_factory=dict)
     usage_notifications: dict[str, Any] = field(default_factory=dict)
 
@@ -96,6 +97,7 @@ class BridgeState:
             message_bindings={str(k): str(v) for k, v in (raw.get("message_bindings") or {}).items()},
             threads=threads,
             approval_cleanup_messages=cleanup,
+            desktop_recovery=dict(raw.get("desktop_recovery") or {}),
             approval_notifications=dict(raw.get("approval_notifications") or {}),
             usage_notifications=dict(raw.get("usage_notifications") or {}),
         )
@@ -103,6 +105,7 @@ class BridgeState:
     def save(self, path: Path) -> None:
         payload = {
             "version": self.version,
+            "desktop_recovery": self.desktop_recovery,
             "approval_notifications": self.approval_notifications,
             "usage_notifications": self.usage_notifications,
             "telegram_update_offset": self.telegram_update_offset,

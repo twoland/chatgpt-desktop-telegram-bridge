@@ -55,6 +55,8 @@ class BridgeConfig:
     log_path: Path | None = None
     protocol_log_path: Path | None = None
     console_log: bool = False
+    desktop_auto_recover: bool = False
+    desktop_recovery_grace_seconds: float = 90
     approval_notifications: bool = True
     approval_poll_interval_seconds: float = 10
     usage_notifications: bool = True
@@ -68,6 +70,8 @@ class BridgeConfig:
     log_backup_count: int = DEFAULT_LOG_BACKUP_COUNT
 
     def __post_init__(self) -> None:
+        if not math.isfinite(self.desktop_recovery_grace_seconds) or self.desktop_recovery_grace_seconds < 30:
+            raise ValueError("bridge.desktop_recovery_grace_seconds must be at least 30 seconds")
         if not math.isfinite(self.approval_poll_interval_seconds) or self.approval_poll_interval_seconds < 5:
             raise ValueError("bridge.approval_poll_interval_seconds must be at least 5 seconds")
         if not isinstance(self.usage_reports_time, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", self.usage_reports_time):
@@ -151,6 +155,8 @@ def load_config(path: Path | None) -> AppConfig:
         log_path=_expand_path(bridge_raw.get("log_path", log_dir / "bridge.log")),
         protocol_log_path=_expand_path(bridge_raw.get("protocol_log_path", log_dir / "protocol.log")),
         console_log=bool(bridge_raw.get("console_log", False)),
+        desktop_auto_recover=bool(bridge_raw.get("desktop_auto_recover", False)),
+        desktop_recovery_grace_seconds=float(bridge_raw.get("desktop_recovery_grace_seconds", 90)),
         approval_notifications=bool(bridge_raw.get("approval_notifications", True)),
         approval_poll_interval_seconds=float(bridge_raw.get("approval_poll_interval_seconds", 10)),
         usage_notifications=bool(bridge_raw.get("usage_notifications", True)),
@@ -205,6 +211,9 @@ log_path = "~/.local/state/codex-telegram-bridge/logs/bridge.log"
 protocol_log_path = "~/.local/state/codex-telegram-bridge/logs/protocol.log"
 console_log = false
 # Read-only approval alerts go only to an explicitly paired private owner chat.
+# Opt-in: graceful relaunch after a previously healthy app loses its launch flag.
+desktop_auto_recover = false
+desktop_recovery_grace_seconds = 90
 approval_notifications = true
 approval_poll_interval_seconds = 10
 # Read-only quota notices use that same private owner destination.

@@ -132,6 +132,12 @@ Notifications are enabled by default when `telegram.primary_chat_id` is an expli
 
 Notification state is saved in the private bridge state file. Definitely rejected transient Telegram sends retry with exponential backoff and respect `retry_after`; sends with an uncertain outcome are held for inspection instead of risking duplicate alerts. A quota recovery notice does not guarantee that an interrupted agent automatically resumes, and does not refresh a stale desktop view. Saved inputs continue through the existing delivery checks and retry rules.
 
+### Automatic recovery after app relaunch (optional)
+
+Set `bridge.desktop_auto_recover = true` to authorize a graceful app restart if a previously connected macOS app reappears as a different process without its remote debugging launch flag. Default **off**. The bridge checks every 15 seconds and waits 90 seconds after loss (`desktop_recovery_grace_seconds`, minimum 30). It requires all registered agents' latest transcript turns to be terminal and acquires desktop input access before rechecking and acting. Unknown or active registered work defers recovery. It does not relaunch an intentionally closed app, restart a process that still has the debugging flag, or attempt initial setup automatically.
+
+Recovery uses the configured app/profile and a graceful native quit, never a force kill or an approval click. Native save/quit dialogs can stop recovery. Draft retention depends on the app's normal save behavior; the missing endpoint prevents inspecting current drafts, so enable this only if that tradeoff is acceptable. Unregistered chats cannot be checked for active work. One attempt per failed app PID is persisted, with at least an hour between attempts; an interrupted or failed attempt requires manual review. Owner-only notices report attempts/results. Restored connectivity is not a delivery receipt: saved inputs still require normal reconciliation and confirmation. This feature does not prove the relaunch was an update.
+
 ### Desktop approval alerts
 
 The fixed-chat bridge checks the app's read-only sidebar status every 10 seconds and sends a short alert to the explicitly paired private owner DM when a registered local agent shows **Needs approval**. This works while another task holds desktop input access and does not require an AI turn. It does not switch chats, scroll, click, grant permissions or forward private request contents to groups. Review and answer the request in the desktop app; a Telegram reply does not approve it.

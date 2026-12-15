@@ -76,6 +76,8 @@ If an outgoing folder needs approval, send the owner the exact folder, destinati
 
 Busy follow-ups enter the app's native queue and run after the current response. Preserve the original objective while incorporating queued corrections and approvals. If a later message resolves a blocker, act on it instead of repeating the old blocker.
 
+The optional `bridge.desktop_auto_recover` feature can gracefully relaunch a previously connected app that restarts without its input flag. It is off by default and needs the host owner's authorization to enable. Registered active/unknown turns defer recovery; drafts rely on native app save behavior because the missing endpoint prevents inspecting them. Native dialogs are never answered automatically. A restored connection is not proof of message delivery.
+
 The fixed-chat bridge can notify the paired owner privately when a registered chat's sidebar shows a pending desktop approval. These generic alerts do not approve anything or expose the request contents to a group. Review native tool/app permissions in the desktop app; never interpret a Telegram acknowledgment as clicking a native approval. Detection requires a rendered sidebar row and does not cover every macOS dialog. Keep substantive approval questions on the established Telegram route while preserving native permission controls.
 
 The bridge manages reactions and typing: 😴 means saved and waiting in the bridge or app queue, 👀 means the exact message is confirmed in an agent turn, and 👌 means its final reply was delivered. Seen is a delivery receipt, not proof of understanding or completion. Do not send these markers manually.
