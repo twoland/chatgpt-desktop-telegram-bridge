@@ -93,3 +93,76 @@ def test_foreign_archive_and_corrupt_archive_fail_closed(tmp_path):
     archive.write_bytes(b'not a zstd frame')
     with pytest.raises(RolloutError, match='compressed'):
         RolloutReader(TASK, tmp_path)
+
+
+def test_removed_archive_cache_is_rebuilt_without_duplicate_replies(tmp_path):
+    archive = compress(write_log(tmp_path, rows=finished('turn', 'Public answer')))
+    before = archive.read_bytes()
+    reader = RolloutReader(TASK, tmp_path)
+    try:
+        expected = reader.refresh()
+        old_cache = reader.path
+        old_cache.unlink()
+        old_cache.parent.rmdir()  # Simulate external temporary-directory cleanup.
+        assert reader.refresh() == expected
+        assert reader.path != old_cache and reader.path.exists()
+        assert reader.refresh() == expected
+        assert archive.read_bytes() == before
+    finally:
+        reader.close()
+
+
+def test_archive_cache_removed_during_refresh_recovers_once(tmp_path, monkeypatch):
+    compress(write_log(tmp_path, rows=finished('turn', 'Public answer')))
+    reader = RolloutReader(TASK, tmp_path)
+    original_refresh = RolloutReader._refresh_current
+    removed = []
+
+    def remove_once(current):
+        if current is reader and not removed:
+            removed.append(current.path)
+            current.path.unlink()
+        return original_refresh(current)
+
+    monkeypatch.setattr(RolloutReader, '_refresh_current', remove_once)
+    try:
+        assert reader.refresh()[-1]['items'][-1]['text'] == 'Public answer'
+        assert reader.path != removed[0]
+    finally:
+        reader.close()
+
+
+def test_removed_cache_does_not_relay_stale_data_when_source_is_invalid(tmp_path):
+    archive = compress(write_log(tmp_path, rows=finished('turn', 'Old answer')))
+    reader = RolloutReader(TASK, tmp_path)
+    try:
+        reader.path.unlink()
+        archive.write_bytes(b'not a zstd frame')
+        with pytest.raises(RolloutError, match='compressed'):
+            reader.refresh()
+    finally:
+        reader.close()
+
+
+def test_history_expansion_recovers_removed_archive_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(RolloutReader, 'INITIAL_TAIL', 512)
+    rows = [*finished('older', 'Earlier receipt'),
+            {'type': 'tool', 'text': 'x' * 600},
+            *finished('recent', 'Latest')]
+    compress(write_log(tmp_path, rows=rows))
+    reader = RolloutReader(TASK, tmp_path)
+    try:
+        assert [turn['turnId'] for turn in reader.refresh()] == ['recent']
+        reader.path.unlink()
+        assert reader.expand_history()
+        assert [turn['turnId'] for turn in reader.refresh()] == ['older', 'recent']
+    finally:
+        reader.close()
+
+
+def test_missing_live_transcript_is_not_replaced_with_stale_receipts(tmp_path):
+    path = write_log(tmp_path, rows=finished('turn', 'Old answer'))
+    reader = RolloutReader(TASK, tmp_path)
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        reader.refresh()

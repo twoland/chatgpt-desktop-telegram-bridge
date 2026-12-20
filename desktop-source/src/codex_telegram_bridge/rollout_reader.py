@@ -127,7 +127,15 @@ class RolloutReader:
         """Recover older pending receipts after restart, within the existing cap."""
         if self.history_start == 0 or self.history_window >= self.MAX_TAIL:
             return False
-        stat = self.path.stat()
+        try:
+            stat = self.path.stat()
+        except FileNotFoundError:
+            if self._archive_cache is None:
+                raise
+            self._replace_reader()
+            if self.history_start == 0 or self.history_window >= self.MAX_TAIL:
+                return False
+            stat = self.path.stat()
         if stat.st_ino != self.inode or stat.st_size < self.offset:
             raise RolloutError("Transcript was replaced or truncated; restart the bridge")
         self.history_window = min(self.history_window * 2, self.MAX_TAIL)
@@ -144,24 +152,35 @@ class RolloutReader:
             path, _ = self._find_transcript()
             if (path != self.source_path or
                     (path.suffix == '.zst' and self._signature(path) != self._source_signature)):
-                # Build and validate the replacement before changing this
-                # reader. A not-yet-started continuation must fail closed.
-                newer = type(self)(self.thread_id, self.sessions)
-                turns = OrderedDict(self.turns)
-                for turn_id, turn in newer.turns.items():
-                    previous = turns.pop(turn_id, None)
-                    if previous:
-                        seen = {item["id"] for item in previous["items"]}
-                        turn = {**turn, "items": previous["items"] + [
-                            item for item in turn["items"] if item["id"] not in seen]}
-                    turns[turn_id] = turn
-                while len(turns) > self.KEEP_TURNS:
-                    turns.popitem(last=False)
-                newer.turns = turns
-                self.close()
-                self.__dict__.update(newer.__dict__)
+                self._replace_reader()
             self._next_discovery_at = time.monotonic() + self.DISCOVERY_INTERVAL
-        return self._refresh_current()
+        try:
+            return self._refresh_current()
+        except FileNotFoundError:
+            # Temporary caches may be removed externally while the listener
+            # stays alive. Only rebuild owned caches; missing live transcripts
+            # must still fail closed. Retry once, including stat/open races.
+            if self._archive_cache is None:
+                raise
+            self._replace_reader()
+            return self._refresh_current()
+
+    def _replace_reader(self):
+        # Validate the source and lifecycle before replacing any existing state.
+        newer = type(self)(self.thread_id, self.sessions)
+        turns = OrderedDict(self.turns)
+        for turn_id, turn in newer.turns.items():
+            previous = turns.pop(turn_id, None)
+            if previous:
+                seen = {item["id"] for item in previous["items"]}
+                turn = {**turn, "items": previous["items"] + [
+                    item for item in turn["items"] if item["id"] not in seen]}
+            turns[turn_id] = turn
+        while len(turns) > self.KEEP_TURNS:
+            turns.popitem(last=False)
+        newer.turns = turns
+        self.close()
+        self.__dict__.update(newer.__dict__)
 
     def _refresh_current(self):
         stat = self.path.stat()
